@@ -1,0 +1,77 @@
+/* Inventory styles are scoped to this dock and its body-mounted modal. */
+.mm1-ri-dock, dialog.mm1-ri-dialog {
+  --ri-bg:#10151c; --ri-edge:#384553; --ri-text:#ebf1fa; --ri-secondary:#a6b5c7;
+  --ri-accent:#64e3cd; --ri-spot:#c5afff;
+  color-scheme:dark; color:var(--ri-text); background:var(--ri-bg);
+  font:12px/1.4 'Segoe UI',system-ui,sans-serif; text-align:left;
+  border:1px solid var(--ri-edge); border-radius:9px; padding:10px;
+  box-sizing:border-box; min-width:0;
+}
+.mm1-ri-dock { width:100%; overflow:auto; max-height:610px; overscroll-behavior:contain; scrollbar-width:thin; }
+:is(.mm1-ri-dock,.mm1-ri-dialog) * { box-sizing:border-box; min-width:0; }
+.mm1-ri-content, .mm1-ri-category, .mm1-ri-image { display:grid; grid-template-columns:minmax(0,1fr); gap:7px; align-content:start; }
+.mm1-ri-row { display:flex; flex-flow:row wrap; gap:5px; align-items:center; }
+.mm1-ri-row strong { font-size:14px; overflow-wrap:anywhere; }
+.mm1-ri-grow { flex:1 1 95px; }
+.mm1-ri-muted, .mm1-ri-caption, .mm1-ri-drop { font-size:11px; color:var(--ri-secondary); }
+.mm1-ri-caption { display:block; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; max-width:100%; }
+.mm1-ri-status { color:var(--ri-accent); overflow-wrap:anywhere; margin-bottom:5px; }
+.mm1-ri-status:empty, .mm1-ri-people:empty, .mm1-ri-images:empty { display:none; }
+.mm1-ri-missing, .mm1-ri-warn { color:#f8bd91; overflow-wrap:anywhere; }
+:is(.mm1-ri-dock,.mm1-ri-dialog) button {
+  display:inline-flex; align-items:center; justify-content:center; gap:4px; padding:4px 7px;
+  color:var(--ri-text); font:600 11px/1.25 'Segoe UI',system-ui,sans-serif; cursor:pointer;
+  border-radius:6px; border:1px solid var(--ri-edge); background:#222c39;
+  min-height:25px; width:auto; height:auto; white-space:normal; max-width:100%; overflow-wrap:anywhere;
+}
+:is(.mm1-ri-dock,.mm1-ri-dialog) button:not(:disabled):hover { border-color:var(--ri-spot); background:#30374a; }
+:is(.mm1-ri-dock,.mm1-ri-dialog) :focus-visible { outline:2px solid var(--ri-accent); outline-offset:1px; }
+:is(.mm1-ri-dock,.mm1-ri-dialog) button:disabled { opacity:.4; cursor:default; }
+:is(.mm1-ri-dock,.mm1-ri-dialog) button:is([aria-pressed=true],.mm1-ri-primary) { background:#362d50; border-color:#a28bda; color:#dfd3ff; }
+:is(.mm1-ri-dock,.mm1-ri-dialog) button.mm1-ri-remove { color:#ffb4ad; }
+:is(.mm1-ri-dock,.mm1-ri-dialog) button.mm1-ri-toggle { background:#292f39; color:#b5c0ca; min-width:35px; border-radius:14px; }
+:is(.mm1-ri-dock,.mm1-ri-dialog) button.mm1-ri-toggle[aria-checked=true] { background:#153d39; color:var(--ri-accent); border-color:#439384; }
+:is(.mm1-ri-dock,.mm1-ri-dialog) .mm1-ri-edit {
+  width:100%; font:12px/1.4 'Segoe UI',system-ui,sans-serif; padding:5px 7px; height:auto;
+  background:#0b1017; color:var(--ri-text); border:1px solid var(--ri-edge); border-radius:5px;
+}
+.mm1-ri-dock .mm1-ri-row .mm1-ri-edit { flex:0 1 190px; }
+.mm1-ri-dock textarea.mm1-ri-edit { min-height:45px; resize:vertical; }
+.mm1-ri-people { display:flex; flex-wrap:wrap; gap:5px; }
+.mm1-ri-dock .mm1-ri-launch { flex:0 1 auto; padding:4px 8px 4px 4px; }
+.mm1-ri-launch[data-off=true] { opacity:.5; }
+.mm1-ri-launch .mm1-ri-caption { color:inherit; flex:1; text-align:left; }
+.mm1-ri-launch img.mm1-ri-thumb { width:29px; height:32px; object-fit:cover; border-radius:4px; flex:none; }
+.mm1-ri-category { border:1px solid var(--ri-edge); background:#171f2a; padding:7px; border-radius:8px; }
+.mm1-ri-drop { border:1px dashed #516278; text-align:center; border-radius:5px; padding:5px; }
+.mm1-ri-images, .mm1-ri-gallery { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(128px,100%),1fr)); gap:7px; }
+.mm1-ri-image { position:relative; border:1px solid var(--ri-edge); padding:5px; background:var(--ri-bg); border-radius:7px; gap:5px; }
+.mm1-ri-image .mm1-ri-row { flex-wrap:nowrap; }
+.mm1-ri-image[data-active=false] .mm1-ri-thumb { opacity:.4; filter:saturate(.25); }
+.mm1-ri-image[data-selected=true] { border-color:var(--ri-spot); }
+.mm1-ri-dock .mm1-ri-check { width:15px; height:15px; accent-color:var(--ri-spot); margin:0; cursor:pointer; }
+.mm1-ri-dock .mm1-ri-preview { cursor:grab; overflow:hidden; width:100%; padding:0; border:0; background:#0a1016; }
+.mm1-ri-preview img.mm1-ri-thumb, .mm1-ri-catalogue img.mm1-ri-thumb { display:block; width:100%; height:120px; object-fit:contain; pointer-events:none; }
+.mm1-ri-dock .mm1-ri-over { outline:2px solid var(--ri-accent); outline-offset:-2px; }
+dialog.mm1-ri-dialog { position:fixed; inset:0; margin:auto; width:min(820px,96vw); max-width:none; max-height:92dvh; overflow:auto; overscroll-behavior:contain; padding:15px; box-shadow:0 12px 64px #000b; }
+dialog.mm1-ri-dialog[open] { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; }
+.mm1-ri-dialog::backdrop { background:#03070bd0; }
+.mm1-ri-dialog > img.mm1-ri-thumb { width:100%; max-height:70dvh; object-fit:contain; }
+.mm1-ri-dialog > .mm1-ri-caption { white-space:pre-wrap; overflow-wrap:anywhere; margin:0; font-size:14px; }
+.mm1-ri-gallery { overflow:auto; max-height:55dvh; align-content:start; }
+.mm1-ri-dialog .mm1-ri-catalogue { flex-direction:column; padding:7px; min-height:140px; }
+.mm1-ri-dialog button.mm1-ri-primary { min-height:35px; }
+.mm1-ri-image[data-active=true] { border-color:#439384; }
+.mm1-ri-dock .mm1-ri-image .mm1-ri-check { position:absolute; top:9px; left:9px; width:18px; height:18px; }
+.mm1-ri-dock .mm1-ri-preview { position:relative; }
+.mm1-ri-badge { position:absolute; left:4px; bottom:4px; padding:1px 6px; border-radius:4px; background:#0b1017e0; color:var(--ri-secondary); font-size:11px; }
+.mm1-ri-image[data-active=true] .mm1-ri-badge { color:var(--ri-accent); }
+.mm1-ri-segs { display:flex; flex-wrap:wrap; gap:3px; }
+:is(.mm1-ri-dock,.mm1-ri-dialog) button.mm1-ri-seg { min-width:25px; min-height:22px; padding:1px 5px; }
+:is(.mm1-ri-dock,.mm1-ri-dialog) button.mm1-ri-seg[data-current] { text-decoration:underline; text-underline-offset:3px; }
+.mm1-ri-content > button { justify-self:start; }
+.mm1-ri-bulk { position:sticky; top:-10px; z-index:1; padding:6px; border:1px solid var(--ri-spot); border-radius:7px; background:#1d1a2b; }
+dialog.mm1-ri-large { width:min(1400px,96vw); padding:0; border:0; }
+dialog.mm1-ri-large > .mm1-ri-dock { max-height:92dvh; }
+.mm1-ri-large .mm1-ri-images { grid-template-columns:repeat(auto-fill,minmax(180px,1fr)); }
+.mm1-ri-large .mm1-ri-preview img.mm1-ri-thumb { height:200px; }

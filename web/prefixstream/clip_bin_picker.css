@@ -1,0 +1,1367 @@
+/* ==========================================================================
+   MiniMax H3 Clip Bin — Clean Desktop Studio Stylesheet (Zero Legacy Cruft)
+   ========================================================================== */
+
+/* === 1. Crisp Flat Studio Shell === */
+.minimax-clip-bin-container.minimax-studio-shell {
+    display: flex;
+    flex-direction: row;
+    align-items: stretch;
+    width: 100%;
+    height: 100%;
+    box-sizing: border-box;
+    background: #111216;
+    border: 1px solid #2e3340;
+    border-radius: 12px;
+    overflow: hidden;
+    font-family: "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    color: #ffffff;
+    user-select: none;
+}
+
+.minimax-clip-bin-container.minimax-studio-shell * {
+    box-sizing: border-box;
+}
+
+/* === 2. Left Flat Control Rail (232px) === */
+.minimax-studio-rail {
+    width: 232px;
+    min-width: 232px;
+    max-width: 232px;
+    height: 100%;
+    background: #181a20;
+    border-right: 1px solid #2b2f3a;
+    padding: 16px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    flex-shrink: 0;
+}
+
+.minimax-studio-rail::-webkit-scrollbar {
+    width: 4px;
+}
+
+.minimax-studio-rail::-webkit-scrollbar-thumb {
+    background: #383e4d;
+    border-radius: 999px;
+}
+
+/* Flat Project Switcher */
+.minimax-proj-dropdown-wrap {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+}
+
+.minimax-proj-trigger {
+    width: 100%;
+    height: 54px;
+    padding: 0 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    background: #22252e;
+    border: 1px solid #353b4a;
+    border-radius: 10px;
+    cursor: pointer;
+    text-align: left;
+    transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.minimax-proj-trigger:hover,
+.minimax-proj-trigger.open {
+    background: #2a2e39;
+    border-color: #3b82f6;
+}
+
+.minimax-proj-trigger-meta {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    gap: 2px;
+}
+
+.minimax-proj-trigger-name {
+    font-size: 15px;
+    font-weight: 700;
+    color: #ffffff;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.minimax-proj-trigger-count {
+    font-size: 12px;
+    font-weight: 600;
+    color: #93c5fd;
+}
+
+.minimax-proj-trigger-caret {
+    font-size: 14px;
+    color: #cbd5e1;
+    flex-shrink: 0;
+}
+
+.minimax-proj-popover {
+    width: 100%;
+    margin-top: 8px;
+    padding: 10px;
+    background: #12141a;
+    border: 1px solid #353b4a;
+    border-radius: 10px;
+    display: flex;
+    flex-direction: column;
+}
+
+.minimax-project-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+
+.minimax-project-pill,
+.minimax-project-add-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 10px;
+    border-radius: 7px;
+    background: #22252e;
+    border: 1px solid #353b4a;
+    color: #e2e8f0;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.minimax-project-pill:hover,
+.minimax-project-add-btn:hover {
+    background: #2c313d;
+    border-color: #60a5fa;
+    color: #ffffff;
+}
+
+.minimax-project-pill.active {
+    background: #2563eb;
+    border-color: #3b82f6;
+    color: #ffffff;
+}
+
+.minimax-project-pill-count {
+    font-size: 12px;
+    color: #cbd5e1;
+}
+
+.minimax-project-add-btn {
+    border-style: dashed;
+    color: #93c5fd;
+}
+
+.minimax-project-inline-new {
+    display: flex;
+    width: 100%;
+    gap: 6px;
+    margin-top: 4px;
+}
+
+.minimax-project-input {
+    flex: 1;
+    min-width: 0;
+    height: 32px;
+    padding: 0 9px;
+    border-radius: 7px;
+    background: #181a20;
+    border: 1px solid #3b82f6;
+    color: #ffffff;
+    font-size: 13px;
+    outline: none;
+}
+
+.minimax-project-create-btn {
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 7px;
+    background: #2563eb;
+    border: none;
+    color: #ffffff;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+/* Rail Section Headers (Crisp & Legible) */
+.minimax-rail-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.minimax-rail-label {
+    font-size: 12px;
+    font-weight: 700;
+    color: #94a3b8;
+    padding-left: 2px;
+}
+
+/* Flat Mode Selector */
+.minimax-rail-mode-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 4px;
+    background: #12141a;
+    border: 1px solid #2b2f3a;
+    border-radius: 10px;
+}
+
+.minimax-rail-mode-btn {
+    width: 100%;
+    height: 38px;
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    border-radius: 7px;
+    background: transparent;
+    border: 1px solid transparent;
+    color: #cbd5e1;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease;
+}
+
+.minimax-rail-mode-btn:hover {
+    color: #ffffff;
+    background: #22252e;
+}
+
+.minimax-rail-mode-btn.active {
+    background: #2563eb;
+    border-color: #3b82f6;
+    color: #ffffff;
+}
+
+/* Flat View Toggle, Search, Star Grid & Mainline Switch */
+.minimax-rail-view-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    background: #12141a;
+    padding: 4px;
+    border-radius: 9px;
+    border: 1px solid #2b2f3a;
+}
+
+.minimax-rail-view-grid .minimax-view-btn {
+    height: 32px;
+    border-radius: 6px;
+    background: transparent;
+    border: none;
+    color: #cbd5e1;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease;
+}
+
+.minimax-rail-view-grid .minimax-view-btn.active {
+    background: #2c313d;
+    color: #ffffff;
+}
+
+.minimax-rail-search {
+    width: 100%;
+    height: 36px;
+    padding: 0 12px;
+    border-radius: 8px;
+    background: #12141a;
+    border: 1px solid #2e3340;
+    color: #ffffff;
+    font-size: 13px;
+    outline: none;
+}
+
+.minimax-rail-search::placeholder {
+    color: #94a3b8;
+}
+
+.minimax-rail-search:focus {
+    border-color: #3b82f6;
+}
+
+.minimax-rail-rating-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 5px;
+}
+
+.minimax-rail-rating-grid .minimax-filter-chip {
+    height: 32px;
+    border-radius: 7px;
+    background: #22252e;
+    border: 1px solid #353b4a;
+    color: #e2e8f0;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.minimax-rail-rating-grid .minimax-filter-chip:hover {
+    background: #2c313d;
+    color: #ffffff;
+}
+
+.minimax-rail-rating-grid .minimax-filter-chip.active {
+    background: #b45309;
+    border-color: #f59e0b;
+    color: #ffffff;
+}
+
+/* Flat Crisp Sliding Toggle Switch */
+.minimax-rail-toggle-btn {
+    position: relative;
+    width: 100%;
+    height: 38px;
+    padding: 0 12px;
+    border-radius: 8px;
+    background: #22252e;
+    border: 1px solid #353b4a;
+    color: #f1f5f9;
+    font-size: 13px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.minimax-rail-toggle-btn:hover {
+    background: #2a2e39;
+}
+
+.minimax-rail-toggle-btn::after {
+    content: "";
+    width: 34px;
+    height: 20px;
+    border-radius: 999px;
+    background: #3f4654;
+    transition: background 0.18s ease;
+    flex-shrink: 0;
+}
+
+.minimax-rail-toggle-btn::before {
+    content: "";
+    position: absolute;
+    right: 28px;
+    width: 16px;
+    height: 16px;
+    border-radius: 999px;
+    background: #ffffff;
+    transition: transform 0.18s ease;
+    z-index: 2;
+}
+
+.minimax-rail-toggle-btn.active {
+    border-color: #10b981;
+    color: #ffffff;
+}
+
+.minimax-rail-toggle-btn.active::after {
+    background: #10b981;
+}
+
+.minimax-rail-toggle-btn.active::before {
+    transform: translateX(14px);
+}
+
+.minimax-rail-spacer {
+    flex: 1;
+    min-height: 4px;
+}
+
+/* Flat Export Action Card */
+.minimax-studio-export-card {
+    background: #12141a;
+    border: 1px solid #2e3340;
+    border-radius: 10px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.minimax-clip-bin-selection-info {
+    font-size: 13px;
+    line-height: 1.5;
+    color: #e2e8f0;
+    word-break: break-word;
+}
+
+.minimax-lineage-badge {
+    display: inline-block;
+    padding: 2px 7px;
+    margin-right: 5px;
+    border-radius: 5px;
+    background: #1e3a8a;
+    color: #bfdbfe;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+.minimax-clip-bin-selected-target {
+    color: #ffffff;
+    font-weight: 700;
+}
+
+.minimax-lineage-stats {
+    color: #cbd5e1;
+    font-size: 12px;
+}
+
+.minimax-footer-quick-picks {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    width: 100%;
+}
+
+.minimax-quick-pill {
+    width: 100%;
+    height: 34px;
+    border-radius: 8px;
+    background: #92400e;
+    border: 1px solid #f59e0b;
+    color: #ffffff;
+    font-size: 13px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+}
+
+.minimax-export-only-btn {
+    width: 100%;
+    height: 44px;
+    border-radius: 9px;
+    padding: 0 14px;
+    font-size: 15px;
+    font-weight: 700;
+    background: #2563eb;
+    border: none;
+    color: #ffffff;
+    cursor: pointer;
+    transition: background 0.14s ease;
+}
+
+.minimax-export-only-btn:hover:not(:disabled) {
+    background: #1d4ed8;
+}
+
+.minimax-export-only-btn:disabled {
+    background: #2c313d;
+    color: #64748b;
+    cursor: not-allowed;
+}
+
+/* Bottom Flat Utility Row */
+.minimax-rail-adv-box {
+    width: 100%;
+}
+
+.minimax-rail-adv-box .minimax-adv-input {
+    width: 100%;
+    height: 34px;
+    padding: 0 10px;
+    border-radius: 7px;
+    background: #12141a;
+    border: 1px solid #353b4a;
+    color: #ffffff;
+    font-size: 13px;
+    outline: none;
+}
+
+.minimax-studio-util-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+}
+
+.minimax-util-btn {
+    height: 34px;
+    border-radius: 7px;
+    background: #22252e;
+    border: 1px solid #353b4a;
+    color: #e2e8f0;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease;
+}
+
+.minimax-util-btn:hover {
+    background: #2c313d;
+    color: #ffffff;
+}
+
+.minimax-util-btn.active {
+    background: #2563eb;
+    border-color: #3b82f6;
+    color: #ffffff;
+}
+
+/* === 3. Right Full-Height Flat Canvas Stage === */
+.minimax-canvas-stage {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: #111216;
+}
+
+.minimax-clip-bin-tree-container {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    flex: 1;
+    overflow: hidden;
+}
+
+.minimax-tree-canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: grab;
+    outline: none;
+}
+
+.minimax-canvas-toast {
+    position: absolute;
+    top: 14px;
+    left: 50%;
+    transform: translate(-50%, -8px);
+    z-index: 25;
+    padding: 6px 14px;
+    border-radius: 8px;
+    background: #181a20;
+    border: 1px solid #3b82f6;
+    color: #ffffff;
+    font-size: 13px;
+    font-weight: 700;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.18s ease, transform 0.18s ease;
+    white-space: nowrap;
+}
+
+.minimax-canvas-toast.visible {
+    opacity: 1;
+    transform: translate(-50%, 0);
+}
+
+.minimax-canvas-hover-video {
+    position: absolute;
+    left: -9999px;
+    top: -9999px;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+    pointer-events: none;
+}
+
+.minimax-tree-empty-overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    color: #cbd5e1;
+    font-size: 15px;
+    font-weight: 600;
+    text-align: center;
+    pointer-events: none;
+}
+
+/* Flat Crisp Camera HUD */
+.minimax-canvas-hud {
+    position: absolute;
+    right: 16px;
+    bottom: 14px;
+    z-index: 15;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 5px 7px;
+    border-radius: 10px;
+    background: #181a20;
+    border: 1px solid #353b4a;
+}
+
+.minimax-hud-sep {
+    width: 1px;
+    height: 18px;
+    background: #353b4a;
+    margin: 0 4px;
+}
+
+.minimax-hud-zoom {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+}
+
+.minimax-hud-btn {
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 7px;
+    background: #22252e;
+    border: none;
+    color: #f1f5f9;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.14s ease;
+}
+
+.minimax-hud-btn:hover {
+    background: #303543;
+    color: #ffffff;
+}
+
+.minimax-hud-btn.minimax-hud-accent {
+    color: #ffffff;
+    background: #2563eb;
+}
+
+.minimax-hud-btn.minimax-hud-accent:hover {
+    background: #1d4ed8;
+}
+
+.minimax-hud-btn.minimax-hud-toggle-on {
+    background: #1e293b;
+    box-shadow: inset 0 0 0 1px #3b82f6;
+    color: #dbeafe;
+}
+
+.minimax-hud-btn.minimax-hud-toggle-on:hover {
+    background: #273549;
+    color: #ffffff;
+}
+
+/* === 4. Deck View (Card Carousel) === */
+.minimax-clip-bin-deck {
+    flex: 1;
+    width: 100%;
+    height: 100%;
+    padding: 20px;
+    display: flex;
+    flex-wrap: wrap;
+    align-content: flex-start;
+    gap: 16px;
+    overflow-y: auto;
+    background-color: #090b10;
+    background-image: radial-gradient(rgba(148, 163, 184, 0.13) 1px, transparent 1px);
+    background-size: 22px 22px;
+}
+
+.minimax-clip-card {
+    width: 210px;
+    background: #141924;
+    border: 1.5px solid rgba(255, 255, 255, 0.09);
+    border-radius: 12px;
+    overflow: hidden;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    transition: all 0.16s ease;
+}
+
+.minimax-clip-card:hover {
+    border-color: rgba(56, 189, 248, 0.55);
+    transform: translateY(-2px);
+}
+
+.minimax-clip-card.active {
+    border-color: #2dd4bf;
+    box-shadow: 0 0 0 1.5px rgba(45, 212, 191, 0.35);
+}
+
+.minimax-clip-thumb-wrap {
+    position: relative;
+    width: 100%;
+    height: 118px;
+    background: #0b0e15;
+    overflow: hidden;
+}
+
+.minimax-clip-thumb,
+.minimax-clip-hover-video {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+.minimax-clip-hover-video {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    transition: opacity 0.18s ease;
+    z-index: 2;
+}
+
+.minimax-clip-thumb-placeholder {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 26px;
+    color: #475569;
+}
+
+.minimax-clip-video-badge {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: rgba(9, 13, 22, 0.78);
+    color: #7dd3fc;
+    font-size: 11px;
+    font-weight: 700;
+    z-index: 5;
+}
+
+.minimax-clip-play-overlay {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: 34px;
+    height: 34px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    color: #ffffff;
+    font-size: 13px;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 0.15s ease;
+    z-index: 5;
+}
+
+.minimax-clip-card:hover .minimax-clip-play-overlay {
+    opacity: 1;
+}
+
+.minimax-clip-delete-btn {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    color: #e2e8f0;
+    font-size: 11px;
+    cursor: pointer;
+    opacity: 0;
+    transition: all 0.15s ease;
+    z-index: 5;
+}
+
+.minimax-clip-card:hover .minimax-clip-delete-btn {
+    opacity: 1;
+}
+
+.minimax-clip-delete-btn:hover {
+    background: #dc2626;
+    border-color: #f87171;
+}
+
+.minimax-clip-active-badge {
+    position: absolute;
+    bottom: 10px;
+    left: 8px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: rgba(13, 148, 136, 0.92);
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 700;
+    z-index: 5;
+    transition: bottom 0.14s ease;
+}
+
+.minimax-clip-card.is-branch-cut .minimax-clip-active-badge {
+    bottom: 32px;
+}
+
+.minimax-clip-body {
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.minimax-clip-shot-name {
+    font-size: 13px;
+    font-weight: 700;
+    color: #f8fafc;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.minimax-clip-metrics,
+.minimax-clip-lineage {
+    font-size: 11px;
+    color: #94a3b8;
+}
+
+.minimax-clip-rating {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+}
+
+.minimax-clip-star {
+    font-size: 15px;
+    cursor: pointer;
+}
+
+.minimax-clip-star.filled {
+    color: #fbbf24;
+}
+
+.minimax-clip-star.empty {
+    color: #334155;
+}
+
+/* === 5. Video Detail Modal === */
+.minimax-video-modal-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 99999;
+    background: rgba(4, 6, 12, 0.78);
+    backdrop-filter: blur(8px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+}
+
+.minimax-video-modal {
+    width: 820px;
+    max-width: 92vw;
+    max-height: 88vh;
+    background: #111622;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 16px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.75);
+    color: #e2e8f0;
+}
+
+.minimax-modal-header {
+    padding: 14px 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    background: #151b2a;
+}
+
+.minimax-modal-title {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.minimax-modal-shot-title {
+    font-size: 15px;
+    font-weight: 700;
+    color: #f8fafc;
+}
+
+.minimax-modal-clip-id {
+    font-size: 12px;
+    color: #64748b;
+}
+
+.minimax-modal-close-btn {
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.06);
+    border: none;
+    color: #cbd5e1;
+    font-size: 14px;
+    cursor: pointer;
+}
+
+.minimax-modal-close-btn:hover {
+    background: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+}
+
+.minimax-modal-body {
+    display: grid;
+    grid-template-columns: 1.45fr 1fr;
+    gap: 16px;
+    padding: 18px;
+    overflow-y: auto;
+}
+
+.minimax-modal-video-wrap {
+    background: #000000;
+    border-radius: 12px;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.minimax-modal-video {
+    width: 100%;
+    max-height: 420px;
+    display: block;
+}
+
+.minimax-modal-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    font-size: 13px;
+}
+
+.minimax-modal-meta-title {
+    font-size: 12px;
+    font-weight: 700;
+    color: #7dd3fc;
+    letter-spacing: 0.04em;
+}
+
+.minimax-modal-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.minimax-modal-row .label {
+    color: #94a3b8;
+    flex-shrink: 0;
+}
+
+.minimax-modal-row .value {
+    color: #f1f5f9;
+    text-align: right;
+    word-break: break-all;
+}
+
+.minimax-modal-prompt-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.minimax-modal-prompt-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.minimax-modal-copy-prompt-btn {
+    padding: 3px 9px;
+    border-radius: 6px;
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    background: rgba(30, 41, 59, 0.85);
+    color: #e2e8f0;
+    font-size: 11px;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+    white-space: nowrap;
+}
+
+.minimax-modal-copy-prompt-btn:hover {
+    background: rgba(51, 65, 85, 0.95);
+    border-color: rgba(96, 165, 250, 0.55);
+    color: #ffffff;
+}
+
+.minimax-modal-copy-prompt-btn.copied {
+    background: rgba(22, 163, 74, 0.22);
+    border-color: rgba(74, 222, 128, 0.6);
+    color: #86efac;
+}
+
+.minimax-modal-prompt-wrap .prompt-content {
+    padding: 10px;
+    border-radius: 8px;
+    background: #0a0d15;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    color: #cbd5e1;
+    font-size: 12px;
+    line-height: 1.5;
+    max-height: 140px;
+    overflow-y: auto;
+}
+
+.minimax-modal-footer {
+    padding: 14px 18px;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    background: #151b2a;
+}
+
+.minimax-modal-select-btn,
+.minimax-modal-branch-btn,
+.minimax-modal-cancel-btn,
+.minimax-modal-delete-btn {
+    height: 36px;
+    padding: 0 16px;
+    border-radius: 9px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    border: none;
+}
+
+.minimax-modal-branch-btn {
+    background: #1e3a8a;
+    border: 1px solid #3b82f6;
+    color: #ffffff;
+}
+
+.minimax-modal-branch-btn:hover {
+    background: #2563eb;
+}
+
+.minimax-modal-select-btn {
+    background: linear-gradient(135deg, #10b981 0%, #0284c7 100%);
+    color: #ffffff;
+}
+
+.minimax-modal-cancel-btn {
+    background: rgba(255, 255, 255, 0.08);
+    color: #e2e8f0;
+}
+
+.minimax-modal-delete-btn {
+    margin-right: auto;
+    background: rgba(220, 38, 38, 0.16);
+    border: 1px solid rgba(248, 113, 113, 0.4);
+    color: #fca5a5;
+}
+
+/* === 6. Standalone Saver Compact Project Bar === */
+.minimax-compact-project-wrap {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    background: #121622;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 10px;
+    padding: 8px 10px;
+    width: 100%;
+    box-sizing: border-box;
+}
+
+.minimax-compact-project-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: #7dd3fc;
+    white-space: nowrap;
+    padding-top: 4px;
+}
+
+/* === 7. Zero-Manual Mid-Clip Continue-From Scrub Card === */
+.minimax-branch-cut-card {
+    background: #12141a;
+    border: 1px solid #2e3340;
+    border-radius: 10px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.minimax-branch-cut-card.is-cut {
+    border-color: #3b82f6;
+    background: #141926;
+}
+
+.minimax-branch-cut-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+}
+
+.minimax-branch-cut-label {
+    font-size: 12px;
+    font-weight: 700;
+    color: #cbd5e1;
+}
+
+.minimax-branch-cut-reset {
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 6px;
+    background: #22252e;
+    border: 1px solid #353b4a;
+    color: #93c5fd;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.minimax-branch-cut-reset:hover {
+    background: #2c313d;
+    color: #ffffff;
+}
+
+.minimax-branch-slider {
+    width: 100%;
+    height: 6px;
+    margin: 2px 0;
+    accent-color: #3b82f6;
+    cursor: pointer;
+}
+
+.minimax-branch-cut-status {
+    font-size: 12px;
+    font-weight: 600;
+    color: #94a3b8;
+    line-height: 1.35;
+}
+
+.minimax-branch-cut-card.is-cut .minimax-branch-cut-status {
+    color: #93c5fd;
+}
+
+/* === 8. Deck Card Mid-Clip Scrub Preview & Trim Overlay === */
+.minimax-clip-scrub-video {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    pointer-events: none;
+    z-index: 1;
+}
+
+.minimax-deck-cut-overlay {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 28px;
+    pointer-events: none;
+    z-index: 4;
+}
+
+.minimax-deck-cut-track {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 6px;
+    background: rgba(15, 23, 42, 0.88);
+}
+
+.minimax-deck-cut-fill {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    background: #3b82f6;
+}
+
+.minimax-deck-cut-tick {
+    position: absolute;
+    bottom: 0;
+    width: 3px;
+    height: 9px;
+    margin-left: -1.5px;
+    background: #fbbf24;
+}
+
+.minimax-deck-cut-pill {
+    position: absolute;
+    bottom: 9px;
+    transform: translateX(-50%);
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: #1e3a8a;
+    border: 1px solid #60a5fa;
+    color: #ffffff;
+    font-size: 10px;
+    font-weight: 700;
+    white-space: nowrap;
+}
+
+.minimax-clip-lineage-cut {
+    display: inline-block;
+    margin-left: 5px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: #1e3a8a;
+    border: 1px solid #60a5fa;
+    color: #e0f2fe;
+    font-size: 10px;
+    font-weight: 700;
+}
+
+.minimax-clip-lineage-scenecut {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: rgba(180, 83, 9, 0.25);
+    border: 1px solid rgba(245, 158, 11, 0.65);
+    color: #fcd34d;
+    font-size: 10.5px;
+    font-weight: 700;
+}
+
+.minimax-lineage-badge.scene-cut {
+    background: rgba(180, 83, 9, 0.28);
+    border-color: rgba(245, 158, 11, 0.72);
+    color: #fcd34d;
+}
+
+.minimax-modal-reparent-select {
+    width: 100%;
+    height: 30px;
+    margin-top: 4px;
+    padding: 0 8px;
+    border-radius: 6px;
+    background: #12141a;
+    border: 1px solid #353b4a;
+    color: #f1f5f9;
+    font-size: 12px;
+    outline: none;
+    cursor: pointer;
+}
+
+.minimax-modal-reparent-select:focus {
+    border-color: #f59e0b;
+}
+
+/* === 5. Virtual Next-Shot Ghost Card === */
+.minimax-clip-card.ghost-next-card {
+    border-style: dashed;
+    border-width: 1.5px;
+    background: rgba(17, 24, 39, 0.55);
+    cursor: default;
+}
+
+.minimax-clip-card.ghost-next-card:hover {
+    transform: none;
+}
+
+.minimax-clip-card.ghost-next-card.kind-continue {
+    border-color: rgba(96, 165, 250, 0.72);
+    background: rgba(30, 58, 138, 0.14);
+}
+
+.minimax-clip-card.ghost-next-card.kind-branch {
+    border-color: rgba(56, 189, 248, 0.78);
+    background: rgba(14, 116, 144, 0.16);
+}
+
+.minimax-clip-card.ghost-next-card.kind-scene_cut {
+    border-color: rgba(245, 158, 11, 0.78);
+    background: rgba(180, 83, 9, 0.16);
+}
+
+.minimax-clip-card.ghost-next-card.kind-initial {
+    border-color: rgba(16, 185, 129, 0.72);
+    background: rgba(6, 95, 70, 0.16);
+}
+
+.minimax-clip-card.ghost-next-card.kind-blocked {
+    border-color: rgba(239, 68, 68, 0.72);
+    background: rgba(127, 29, 29, 0.16);
+}
+
+.minimax-ghost-thumb {
+    position: relative;
+    width: 100%;
+    height: 118px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    background: rgba(15, 23, 42, 0.58);
+    border-bottom: 1px dashed rgba(148, 163, 184, 0.25);
+}
+
+.minimax-ghost-pill {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    color: #f8fafc;
+    background: rgba(37, 99, 235, 0.85);
+}
+
+.minimax-clip-card.ghost-next-card.kind-branch .minimax-ghost-pill {
+    background: rgba(3, 105, 161, 0.9);
+}
+
+.minimax-clip-card.ghost-next-card.kind-scene_cut .minimax-ghost-pill {
+    background: rgba(146, 64, 14, 0.92);
+    color: #fde68a;
+}
+
+.minimax-clip-card.ghost-next-card.kind-initial .minimax-ghost-pill {
+    background: rgba(6, 95, 70, 0.9);
+    color: #a7f3d0;
+}
+
+.minimax-clip-card.ghost-next-card.kind-blocked .minimax-ghost-pill {
+    background: rgba(153, 27, 27, 0.9);
+    color: #fecaca;
+}
+
+.minimax-ghost-icon {
+    font-size: 24px;
+    opacity: 0.92;
+    margin-top: 12px;
+}
+
+.minimax-ghost-hint {
+    font-size: 10.5px;
+    color: #94a3b8;
+}

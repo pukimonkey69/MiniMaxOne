@@ -1,0 +1,784 @@
+// Exercise actual gallery/modal rendering with hostile metadata, without ComfyUI.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const elements = [];
+const htmlWrites = [];
+class Element {
+    constructor(tag) {
+        this.tag = tag;
+        this.children = [];
+        this.style = {};
+        this._dataset = {};
+        this.classList = { add() {}, remove() {} };
+        elements.push(this);
+    }
+    get dataset() { return this._dataset; }
+    set innerHTML(value) { htmlWrites.push(value); this.children = []; }
+    appendChild(child) { this.children.push(child); child.parentNode = this; }
+    addEventListener(type, fn) {
+        this._listeners = this._listeners || {};
+        (this._listeners[type] = this._listeners[type] || []).push(fn);
+    }
+    dispatch(type, evt = {}) {
+        for (const fn of (this._listeners?.[type] || [])) fn(evt);
+    }
+    querySelector() { return new Element('placeholder'); }
+    querySelectorAll() { return []; }
+    remove() {}
+    pause() {}
+}
+
+(async () => {
+    const hostile = '<img src=x onerror="globalThis.pwned=true"> & \'quoted\'';
+    const clip1 = { clip_id: 'shot1_id', shot_tag: 'Shot 1', prompt: hostile, parent_clip_id: '',
+        created_at: '2026-09-08 12:00:00', frames: 124, duration_seconds: 5.16, fps: 24,
+        rating: 4, has_video: true, video_url: '/view?filename=shot1.mp4' };
+    const clip2 = { clip_id: hostile, shot_tag: hostile, prompt: hostile, parent_clip_id: 'shot1_id',
+        created_at: hostile, frames: hostile, duration_seconds: hostile, fps: hostile,
+        rating: 3, has_video: true, video_url: '/view?filename=video.mp4' };
+    const timers = [];
+    const listeners = new Map();
+    let currentLocale = 'zh';
+    const context = vm.createContext({
+        document: { createElement: tag => new Element(tag), getElementById: () => null,
+            head: new Element('head'), body: new Element('body') },
+        window: { addEventListener() {}, removeEventListener() {} },
+        app: {
+            registerExtension() {},
+            extensionManager: { setting: { get: (k) => (k === 'Comfy.Locale' ? currentLocale : null) } },
+        },
+        api: { fetchApi: async () => ({ ok: true, json: async () => ({ clips: [clip1, clip2] }) }),
+            addEventListener: (key, fn) => listeners.set(key, fn),
+            removeEventListener: key => listeners.delete(key) },
+        setTimeout: fn => { timers.push(fn); return timers.length; }, clearTimeout() {},
+        URL, console, encodeURIComponent,
+    });
+    const source = fs.readFileSync(path.join(__dirname, '../../web/prefixstream/clip_bin_picker.js'), 'utf8')
+        .replace(/^import .*;\r?\n/gm, '')
+        .replace(/^export (?=function)/gm, '').replaceAll('import.meta.url', '"https://localhost/extensions/clip_bin_picker.js"');
+    vm.runInContext(source, context);
+
+    async function drainTimers() {
+        await new Promise(resolve => setImmediate(resolve));
+        while (timers.length > 0) {
+            await timers.shift()();
+            await new Promise(resolve => setImmediate(resolve));
+        }
+    }
+
+    // Test 1: Deck View with MiniMaxClipBinPicker
+    const node = { id: 1, size: [520, 380], addDOMWidget() {}, widgets: [
+        { name: 'project_name', value: hostile }, { name: 'mode', value: 'Auto (首段全新 / 后续自动接力)' },
+        { name: 'clip_selection', value: hostile }, { name: 'filter_rating', value: 'All (1-5 ⭐)' },
+        { name: 'custom_clip_path', value: '' }, { name: 'view_mode', value: 'Deck (卡片流)' },
+    ] };
+    context.setupClipBinPickerWidget(node);
+    // Verify native dropdown/input widgets are hidden so the visual control bar replaces them
+    for (const w of node.widgets) {
+        assert.equal(w.type, 'hidden', `native widget ${w.name} should be hidden`);
+    }
+    const strictBtn = elements.find(e => e.className?.includes('minimax-seg-btn') && e.dataset?.modeKey === 'strict');
+    assert.ok(strictBtn, 'mode segmented button renders');
+    strictBtn.onclick({ stopPropagation() {} });
+    assert.ok(node.widgets.find(w => w.name === 'mode').value.startsWith('Strict Chaining'), 'mode pill updates mode widget');
+    const star4Btn = elements.find(e => e.className?.includes('minimax-filter-chip') && e.dataset?.ratingKey === '4');
+    assert.ok(star4Btn, 'star filter chip renders');
+    star4Btn.onclick({ stopPropagation() {} });
+    assert.ok(node.widgets.find(w => w.name === 'filter_rating').value.includes('⭐⭐⭐⭐'), 'rating chip updates filter_rating widget');
+    // Reset rating back to All so both hostile clips render for XSS verification
+    const starAllBtn = elements.find(e => e.className?.includes('minimax-filter-chip') && e.dataset?.ratingKey === 'all');
+    starAllBtn.onclick({ stopPropagation() {} });
+    await drainTimers();
+    const play = elements.find(e => e.className === 'minimax-clip-play-overlay');
+    assert.ok(play, 'gallery renders the video card');
+    play.onclick({ stopPropagation() {} });
+    assert.ok(elements.find(e => e.className === 'minimax-modal-meta'), 'modal renders');
+    for (const value of htmlWrites) {
+        assert.ok(!value.includes('<img'), 'metadata must never become an HTML image element');
+        assert.ok(!value.includes(hostile), 'metadata must be escaped in every HTML sink');
+    }
+    assert.ok(htmlWrites.some(value => value.includes('&lt;img')), 'hostile text remains visible as text');
+    assert.equal(context.pwned, undefined);
+    const initialCard = elements.find(e => e.className?.includes('initial-card'));
+    initialCard.onclick();
+    assert.equal(node.widgets.find(w => w.name === 'clip_selection').value, 'initial');
+    await drainTimers();
+    assert.equal(listeners.size, 2);
+    node.onRemoved();
+    await drainTimers();
+    assert.equal(listeners.size, 0, 'deleted nodes release API subscriptions');
+
+    // Test 2: Tree View with MiniMaxClipBinTreePicker
+    const beforeCount = elements.length;
+    const treeNode = { id: 2, type: 'MiniMaxClipBinTreePicker', size: [680, 440], addDOMWidget() {}, setSize() {}, widgets: [
+        { name: 'project_name', value: hostile }, { name: 'mode', value: 'Auto (首段全新 / 后续自动接力)' },
+        { name: 'clip_selection', value: hostile }, { name: 'filter_rating', value: 'All' },
+        { name: 'view_mode', value: 'Tree (关系树)' },
+    ] };
+    context.setupClipBinPickerWidget(treeNode);
+    await drainTimers();
+    const treeEls = elements.slice(beforeCount);
+    assert.ok(treeEls.some(e => e.className === 'minimax-tree-canvas'), 'tree renders on dedicated 2D canvas');
+    assert.ok(treeNode._minimaxTreeScene && treeNode._minimaxTreeScene.placed.length === 2, 'canvas scene places both clips');
+    const firstCard = treeNode._minimaxTreeScene.placed[0];
+    const cardHit = treeNode._minimaxHitTestTree(firstCard.x + 50, firstCard.y + 40);
+    assert.equal(cardHit?.kind, 'card', 'canvas hitTest detects card body');
+    const starHit = treeNode._minimaxHitTestTree(firstCard.x + 15, firstCard.y + 135);
+    assert.equal(starHit?.kind, 'star', 'canvas hitTest detects star rating');
+    assert.equal(starHit?.star, 1, 'canvas hitTest identifies star index');
+    const initSegBtn = treeEls.find(e => e.className?.includes('minimax-seg-btn') && e.dataset?.modeKey === 'initial');
+    const autoSegBtn = treeEls.find(e => e.className?.includes('minimax-seg-btn') && e.dataset?.modeKey === 'auto');
+    const exportBtn = treeEls.find(e => e.className === 'minimax-export-only-btn');
+    assert.ok(exportBtn, 'export-only button renders in footer');
+    assert.equal(exportBtn.disabled, false, 'export-only button enabled when clip selected');
+    assert.ok(exportBtn.innerText.includes('段'), 'export-only button displays clip count');
+    initSegBtn.onclick({ stopPropagation() {} });
+    assert.equal(treeNode.widgets.find(w => w.name === 'clip_selection').value, 'initial', 'initial pill starts without context');
+    await drainTimers();
+    assert.equal(exportBtn.disabled, true, 'export-only button disabled in initial mode');
+    autoSegBtn.onclick({ stopPropagation() {} });
+    assert.equal(treeNode.widgets.find(w => w.name === 'clip_selection').value, 'latest', 'auto pill switches back to latest');
+    await drainTimers();
+    assert.equal(exportBtn.disabled, false, 'export-only button re-enabled in latest mode');
+    for (const value of htmlWrites) {
+        assert.ok(!value.includes('<img'), 'metadata in tree must never become an HTML image element');
+        assert.ok(!value.includes(hostile), 'metadata in tree must be escaped in every HTML sink');
+    }
+    treeNode.onRemoved();
+    await drainTimers();
+
+    // Test 3: Export-Only button isolates LineageDecode branch without triggering Sampler
+    const queuedSnapshots = [];
+    context.app.queuePrompt = async () => {
+        queuedSnapshots.push(new Map(mockGraph._nodes.map(n => [n.id, n.mode])));
+    };
+    const mockGraph = {
+        links: {
+            1: { id: 1, origin_id: 10, target_id: 20 }, // TreePicker -> LineageDecode
+            2: { id: 2, origin_id: 30, target_id: 20 }, // GetNode(vedio_vae) -> LineageDecode
+            3: { id: 3, origin_id: 20, target_id: 21 }, // LineageDecode -> VHS Export
+            4: { id: 4, origin_id: 40, target_id: 41 }, // VAELoader -> SetNode(vedio_vae)
+            5: { id: 5, origin_id: 50, target_id: 51 }, // UNETLoader -> Sampler
+            6: { id: 6, origin_id: 51, target_id: 52 }, // Sampler -> VHS Preview
+        },
+        _nodes: [
+            { id: 10, type: 'MiniMaxClipBinTreePicker', mode: 0, inputs: [], outputs: [{ name: 'lineage', links: [1] }] },
+            { id: 20, type: 'MiniMaxClipBinLineageDecode', mode: 2, inputs: [{ link: 1 }, { link: 2 }], outputs: [{ links: [3] }] },
+            { id: 21, type: 'VHS_VideoCombine', mode: 2, inputs: [{ link: 3 }], outputs: [] },
+            { id: 30, type: 'GetNode', mode: 0, widgets_values: ['vedio_vae'], inputs: [], outputs: [{ links: [2] }] },
+            { id: 40, type: 'VAELoader', mode: 0, inputs: [], outputs: [{ links: [4] }] },
+            { id: 41, type: 'SetNode', mode: 0, widgets_values: ['vedio_vae'], inputs: [{ link: 4 }], outputs: [] },
+            { id: 50, type: 'UNETLoader', mode: 0, inputs: [], outputs: [{ links: [5] }] },
+            { id: 51, type: 'SamplerCustomAdvanced', mode: 0, inputs: [{ link: 5 }], outputs: [{ links: [6] }] },
+            { id: 52, type: 'VHS_VideoCombine', mode: 0, inputs: [{ link: 6 }], outputs: [] },
+        ],
+        setDirtyCanvas() {},
+    };
+    const pickerInGraph = mockGraph._nodes[0];
+    pickerInGraph.graph = mockGraph;
+    const exportRes = await context.runLineageExportOnly(pickerInGraph);
+    assert.equal(exportRes.ok, true, 'export-only succeeds when LineageDecode is connected');
+    assert.equal(queuedSnapshots.length, 1, 'queuePrompt called once');
+    const snap = queuedSnapshots[0];
+    assert.equal(snap.get(10), 0, 'TreePicker active during export');
+    assert.equal(snap.get(20), 0, 'LineageDecode temporarily unmuted');
+    assert.equal(snap.get(21), 0, 'VHS Export temporarily unmuted');
+    assert.equal(snap.get(30), 0, 'GetNode(vedio_vae) active');
+    assert.equal(snap.get(40), 0, 'VAELoader active via SetNode');
+    assert.equal(snap.get(41), 0, 'SetNode(vedio_vae) active');
+    assert.equal(snap.get(50), 2, 'UNETLoader muted during export');
+    assert.equal(snap.get(51), 2, 'Sampler muted during export');
+    assert.equal(snap.get(52), 2, 'Single-clip VHS muted during export');
+    // Verify original modes restored immediately after queuePrompt
+    assert.equal(mockGraph._nodes.find(n => n.id === 20).mode, 2, 'LineageDecode restored to muted');
+    assert.equal(mockGraph._nodes.find(n => n.id === 21).mode, 2, 'VHS Export restored to muted');
+    assert.equal(mockGraph._nodes.find(n => n.id === 51).mode, 0, 'Sampler restored to active');
+
+    // Test 4: Saver hides entire project bar when clip_context is linked
+    const beforeSaverCount = elements.length;
+    const saverNode = {
+        id: 3,
+        type: 'PrefixStreamClipBinSaver',
+        inputs: [{ name: 'clip_context', link: 564 }],
+        widgets: [{ name: 'project_name', value: 'Default_Project' }],
+        addDOMWidget() {},
+    };
+    context.setupCompactProjectBarWidget(saverNode, 'project_name');
+    await drainTimers();
+    const saverEls = elements.slice(beforeSaverCount);
+    const saverWrap = saverEls.find(e => e.className === 'minimax-compact-project-wrap');
+    assert.ok(saverWrap && saverWrap.style.display === 'none', 'Saver hides project bar completely when clip_context linked');
+    saverNode.inputs[0].link = null;
+    saverNode.onConnectionsChange();
+    await drainTimers();
+    assert.equal(saverWrap.style.display, 'flex', 'Saver shows project bar when clip_context unlinked');
+    saverNode.onRemoved();
+
+    // Test 5: Live Comfy.Locale switching (en vs zh)
+    currentLocale = 'en';
+    const beforeEnCount = elements.length;
+    const enNode = { id: 4, type: 'MiniMaxClipBinTreePicker', size: [1060, 620], addDOMWidget() {}, setSize() {}, widgets: [
+        { name: 'project_name', value: 'Proj_EN' }, { name: 'mode', value: 'Auto (首段全新 / 后续自动接力)' },
+        { name: 'clip_selection', value: 'latest' }, { name: 'filter_rating', value: 'All' },
+        { name: 'view_mode', value: 'Tree (关系树)' },
+    ] };
+    context.setupClipBinPickerWidget(enNode);
+    await drainTimers();
+    const enEls = elements.slice(beforeEnCount);
+    const enAutoBtn = enEls.find(e => e.className?.includes('minimax-seg-btn') && e.dataset?.modeKey === 'auto');
+    const enExportBtn = enEls.find(e => e.className === 'minimax-export-only-btn');
+    const enHudFocus = enEls.find(e => e.className?.includes('minimax-hud-accent'));
+    assert.ok(enAutoBtn.innerText.includes('Auto Continue'), 'en locale renders English mode button');
+    assert.ok(enExportBtn.innerText.includes('Export Only') && enExportBtn.innerText.includes('clip'), 'en locale renders English export button');
+    assert.ok(enHudFocus.innerText.includes('Focus'), 'en locale renders English HUD button');
+    // Switch back to zh dynamically and reload
+    currentLocale = 'zh';
+    enNode._minimaxReloadClips();
+    await drainTimers();
+    assert.ok(enAutoBtn.innerText.includes('自动续写'), 'switching Comfy.Locale to zh updates mode button');
+    assert.ok(enExportBtn.innerText.includes('仅导出') && enExportBtn.innerText.includes('段'), 'switching Comfy.Locale to zh updates export button');
+    assert.ok(enHudFocus.innerText.includes('聚焦'), 'switching Comfy.Locale to zh updates HUD button');
+    enNode.onRemoved();
+
+    // Test 6: Zero-manual mid-clip continue-from slider, modal cut button, and tree edge cut badge
+    currentLocale = 'zh';
+    const branchClip1 = {
+        clip_id: 'bclip_root', shot_tag: 'Shot 1', prompt: 'root', parent_clip_id: '',
+        created_at: '2026-09-08 12:00:00', frames: 124, latent_frames: 124, duration_seconds: 5.17, fps: 24,
+        rating: 4, has_video: true, video_url: '/view?filename=root.mp4',
+    };
+    const branchClip2 = {
+        clip_id: 'bclip_cut_child', shot_tag: 'Shot 2B', prompt: 'branch', parent_clip_id: 'bclip_root',
+        parent_end_steps: 22, parent_end_frames: 73, minimax_prefix_frames: 22,
+        created_at: '2026-09-08 12:01:00', frames: 102, latent_frames: 124, duration_seconds: 4.25, fps: 24,
+        rating: 5, has_video: true, video_url: '/view?filename=branch.mp4',
+    };
+    const beforeBranchCount = elements.length;
+    const branchApiContext = {
+        fetchApi: async () => ({ ok: true, json: async () => ({ clips: [branchClip2, branchClip1] }) }),
+        addEventListener: (key, fn) => listeners.set(key, fn),
+        removeEventListener: key => listeners.delete(key),
+    };
+    context.api.fetchApi = branchApiContext.fetchApi;
+    const branchNode = {
+        id: 5, type: 'MiniMaxClipBinTreePicker', size: [1060, 620], addDOMWidget() {}, setSize() {},
+        widgets: [
+            { name: 'project_name', value: 'BranchProj' },
+            { name: 'mode', value: 'Auto (首段全新 / 后续自动接力)' },
+            { name: 'clip_selection', value: 'bclip_root' },
+            { name: 'filter_rating', value: 'All' },
+            { name: 'branch_cut_frames', value: 0 },
+            { name: 'view_mode', value: 'Tree (关系树)' },
+        ],
+    };
+    context.setupClipBinPickerWidget(branchNode);
+    await drainTimers();
+    const branchEls = elements.slice(beforeBranchCount);
+    const cutWidget = branchNode.widgets.find(w => w.name === 'branch_cut_frames');
+    assert.equal(cutWidget.type, 'hidden', 'branch_cut_frames widget is hidden behind Studio UI');
+    const slider = branchEls.find(e => e.className === 'minimax-branch-slider');
+    const cutCard = branchEls.find(e => e.className?.includes('minimax-branch-cut-card'));
+    const resetBtn = branchEls.find(e => e.className === 'minimax-branch-cut-reset');
+    assert.ok(slider && cutCard && resetBtn, 'continue-from slider card renders in left rail');
+    assert.equal(cutCard.style.display, 'flex', 'slider visible for multi-point clip');
+    // Move slider to index 4 -> 73 frames (3.0s)
+    slider.value = '4';
+    slider.oninput({ stopPropagation() {} });
+    assert.equal(cutWidget.value, 73, 'dragging slider updates branch_cut_frames to snapped grid point');
+    assert.equal(resetBtn.style.display, 'inline-flex', 'reset button appears when mid-clip cut is active');
+    resetBtn.onclick({ stopPropagation() {} });
+    assert.equal(cutWidget.value, 0, 'reset button restores continuation from end');
+
+    // Tree edge records cutSec for mid-clip branched child
+    const cutEdge = branchNode._minimaxTreeScene.edges.find(e => e.toId === 'bclip_cut_child');
+    assert.ok(cutEdge && Math.abs(cutEdge.cutSec - 73 / 24) < 0.05, 'tree edge carries cutSec timestamp');
+
+    // Switching to another clip resets branch_cut_frames back to 0
+    slider.value = '4';
+    slider.oninput({ stopPropagation() {} });
+    assert.equal(cutWidget.value, 73);
+    const treeCanvasEl = branchEls.find(e => e.className === 'minimax-tree-canvas');
+    treeCanvasEl.dispatch('keydown', { key: 'ArrowRight', preventDefault() {}, stopPropagation() {} });
+    await drainTimers();
+    assert.equal(branchNode.widgets.find(w => w.name === 'clip_selection').value, 'bclip_cut_child');
+    assert.equal(cutWidget.value, 0, 'switching clip resets branch_cut_frames to 0');
+
+    // Open detail modal on child clip and click "Continue from Here" at 2.83s -> snaps to 68f
+    const beforeModalCount = elements.length;
+    treeCanvasEl.dispatch('keydown', { key: ' ', preventDefault() {}, stopPropagation() {} });
+    const modalEls = elements.slice(beforeModalCount);
+    const modalVideo = modalEls.find(e => e.className === 'minimax-modal-video');
+    const branchHereBtn = modalEls.find(e => e.className === 'minimax-modal-branch-btn');
+    assert.ok(modalVideo && branchHereBtn, 'modal renders Continue from Here button');
+    modalVideo.currentTime = 2.83;
+    modalVideo.dispatch('timeupdate');
+    assert.ok(branchHereBtn.innerText.includes('2.8s'), 'modal branch button shows snapped seconds');
+    branchHereBtn.onclick();
+    await drainTimers();
+    assert.equal(cutWidget.value, 68, 'modal branch button snaps 2.83s on 22f-prefix clip to 68 body frames');
+    branchNode.onRemoved();
+
+    // Test 7: Deck view Mid-Clip Branching overlay, live scrub video, and cut badge on child card
+    const beforeDeckBranch = elements.length;
+    const deckBranchNode = {
+        id: 6, type: 'MiniMaxClipBinPicker', size: [760, 460], addDOMWidget() {}, setSize() {},
+        widgets: [
+            { name: 'project_name', value: 'BranchProj' },
+            { name: 'mode', value: 'Auto (首段全新 / 后续自动接力)' },
+            { name: 'clip_selection', value: 'latest' },
+            { name: 'filter_rating', value: 'All' },
+            { name: 'branch_cut_frames', value: 0 },
+            { name: 'view_mode', value: 'Deck (卡片流)' },
+        ],
+    };
+    context.setupClipBinPickerWidget(deckBranchNode);
+    await drainTimers();
+    const deckEls = elements.slice(beforeDeckBranch);
+    const deckCutWidget = deckBranchNode.widgets.find(w => w.name === 'branch_cut_frames');
+    const deckSlider = deckEls.find(e => e.className === 'minimax-branch-slider');
+    const deckCutOverlays = deckEls.filter(e => e.className === 'minimax-deck-cut-overlay');
+    const deckCutPills = deckEls.filter(e => e.className === 'minimax-deck-cut-pill');
+    assert.ok(deckSlider && deckCutOverlays.length >= 2, 'Deck view renders cut overlays and rail slider');
+    // Child card (branchClip2) has parent_end_frames=73 -> displays ✂️ 3.0s badge in lineage row
+    assert.ok(htmlWrites.some(h => h.includes('minimax-clip-lineage-cut') && h.includes('3.0s')), 'Deck child card shows mid-clip cut badge');
+    // Drag slider on Deck view (latest = branchClip2, 102f body) to index 3 -> 68f (2.8s)
+    deckSlider.value = '3';
+    deckSlider.oninput({ stopPropagation() {} });
+    assert.equal(deckCutWidget.value, 68, 'Deck slider updates branch_cut_frames');
+    assert.equal(deckCutOverlays[0].style.display, 'block', 'Active Deck card displays trim bar overlay');
+    assert.ok(deckCutPills[0].innerText.includes('2.8s'), 'Active Deck card trim pill displays snapped seconds');
+    assert.ok(elements.slice(beforeDeckBranch).some(e => e.className === 'minimax-clip-scrub-video'), 'Active Deck card mounts live scrub video');
+    deckBranchNode.onRemoved();
+
+    // Test 8: Node combo option localization (web/node_i18n.js) & Timeline I18N (web/video_timeline.js)
+    const nodeI18nSrc = fs.readFileSync(path.join(__dirname, '../../web/prefixstream/node_i18n.js'), 'utf8')
+        .replace(/^import .*;\r?\n/gm, '')
+        .replace(/export\s+(?=const|function)/g, '');
+    const i18nCtx = vm.createContext({
+        document: context.document,
+        navigator: { language: 'en-US' },
+        app: context.app,
+        console,
+    });
+    vm.runInContext(nodeI18nSrc, i18nCtx);
+    const cfgNode = {
+        comfyClass: 'MiniMaxPrefixCacheConfig',
+        widgets: [
+            { name: 'cache_mode', type: 'combo', value: 'Native Masked AV (Recommended)' },
+            { name: 'continuation_frames', type: 'combo', value: '39' },
+            { name: 'audio_tail_carryover', type: 'combo', value: 'Match Video Handover' },
+            { name: 'audio_continuation_mode', type: 'combo', value: 'Auto (Recommended)' },
+            { name: 'anchor_sink_mode', type: 'combo', value: 'Fixed Shot Keystone (固定机位防劣化)' },
+        ],
+    };
+    i18nCtx.attachComboLocalization(cfgNode);
+    currentLocale = 'zh';
+    assert.equal(cfgNode.widgets[0].options.getOptionLabel(cfgNode.widgets[0].value), '原生 AV 遮罩 (推荐)');
+    assert.equal(cfgNode.widgets[1].options.getOptionLabel(cfgNode.widgets[1].value), '39 (推荐)');
+    assert.equal(cfgNode.widgets[2].options.getOptionLabel(cfgNode.widgets[2].value), '对齐视频交接点');
+    assert.equal(cfgNode.widgets[3].options.getOptionLabel(cfgNode.widgets[3].value), '自动选择 (推荐)');
+    assert.equal(cfgNode.widgets[4].options.getOptionLabel(cfgNode.widgets[4].value), '固定机位首帧锁定 (防劣化)');
+    assert.equal(cfgNode.widgets[4].options.getOptionLabel('Origin 1f (Global RoPE)'), '首帧锚点 1f (全局 RoPE)');
+    currentLocale = 'en';
+    assert.equal(cfgNode.widgets[0].options.getOptionLabel(cfgNode.widgets[0].value), 'Native Masked AV (Recommended)');
+    assert.equal(cfgNode.widgets[4].options.getOptionLabel(cfgNode.widgets[4].value), 'Fixed Shot Keystone');
+    assert.equal(cfgNode.widgets[4].value, 'Fixed Shot Keystone (固定机位防劣化)', 'raw widget value must remain unchanged for workflow compat');
+
+    // Also verify video_timeline.js TIMELINE_I18N zh/en key parity & dynamic locale switching
+    const timelineSrc = fs.readFileSync(path.join(__dirname, '../../web/prefixstream/video_timeline.js'), 'utf8')
+        .replace(/^import .*;\r?\n/gm, '')
+        .replaceAll('import.meta.url', '"https://localhost/extensions/video_timeline.js"');
+    const timelineCtx = vm.createContext({
+        document: context.document,
+        window: context.window,
+        navigator: { language: 'en-US' },
+        app: context.app,
+        api: context.api,
+        setTimeout: context.setTimeout,
+        clearTimeout: context.clearTimeout,
+        URL, console, encodeURIComponent,
+    });
+    vm.runInContext(timelineSrc, timelineCtx);
+    const timelineI18n = vm.runInContext('TIMELINE_I18N', timelineCtx);
+    const zhTimelineKeys = Object.keys(timelineI18n.zh);
+    const enTimelineKeys = Object.keys(timelineI18n.en);
+    assert.deepEqual(zhTimelineKeys.sort(), enTimelineKeys.sort(), 'TIMELINE_I18N zh and en must share exact keys');
+    for (const [k, v] of Object.entries(timelineI18n.en)) {
+        assert.ok(!/[\u4e00-\u9fff]/.test(String(v)), `TIMELINE_I18N.en.${k} must not contain Chinese characters`);
+    }
+    const pickerI18n = vm.runInContext('I18N', context);
+    const i18nZhKeys = Object.keys(pickerI18n.zh);
+    const i18nEnKeys = Object.keys(pickerI18n.en);
+    assert.deepEqual(i18nZhKeys.sort(), i18nEnKeys.sort(), 'clip_bin_picker I18N zh and en must share exact keys');
+
+    // Test 9: MiniMaxPrefixCacheConfig visual Studio UI (web/config_studio.js)
+    const configStudioSrc = fs.readFileSync(path.join(__dirname, '../../web/prefixstream/config_studio.js'), 'utf8')
+        .replace(/^import .*;\r?\n/gm, '')
+        .replaceAll('import.meta.url', '"https://localhost/extensions/config_studio.js"');
+    const cfgCtx = vm.createContext({
+        document: context.document,
+        navigator: { language: 'zh-CN' },
+        app: context.app,
+        URL, console,
+    });
+    vm.runInContext(configStudioSrc, cfgCtx);
+    const cfgI18n = vm.runInContext('CONFIG_I18N', cfgCtx);
+    assert.deepEqual(Object.keys(cfgI18n.zh).sort(), Object.keys(cfgI18n.en).sort(), 'CONFIG_I18N zh and en must share exact keys');
+    for (const [k, v] of Object.entries(cfgI18n.en)) {
+        assert.ok(!/[\u4e00-\u9fff]/.test(String(v)), `CONFIG_I18N.en.${k} must not contain CJK characters`);
+    }
+
+    currentLocale = 'zh';
+    const beforeCfgEls = elements.length;
+    const cfgStudioNode = {
+        id: 99,
+        size: [390, 420],
+        addDOMWidget() {},
+        setSize(sz) { this.size = sz; },
+        setDirtyCanvas() {},
+        widgets: [
+            { name: 'cache_mode', type: 'combo', value: 'Native Masked AV (Recommended)' },
+            { name: 'continuation_frames', type: 'combo', value: '39' },
+            { name: 'audio_tail_carryover', type: 'combo', value: 'Match Video Handover' },
+            { name: 'audio_feather_ticks', type: 'number', value: 0 },
+            { name: 'video_context_denoise', type: 'number', value: 0.0 },
+            { name: 'audio_continuation_mode', type: 'combo', value: 'Auto (Recommended)' },
+            { name: 'anchor_sink_mode', type: 'combo', value: 'Off (Default)' },
+            { name: 'tail_noise_aug', type: 'number', value: 0.0 },
+            { name: 'spectral_clamp_strength', type: 'number', value: 0.55 },
+            { name: 'dit_feature_guard', type: 'number', value: 0.55 },
+            { name: 'ref_lighting_balance', type: 'number', value: 1.5 },
+        ],
+    };
+    cfgCtx.setupCacheConfigWidget(cfgStudioNode);
+    for (const w of cfgStudioNode.widgets) {
+        assert.equal(w.type, 'hidden', `config widget ${w.name} should be hidden by Studio card`);
+    }
+    const cfgEls = elements.slice(beforeCfgEls);
+    const fixedPresetBtn = cfgEls.find(e => e.dataset?.presetKey === 'fixed');
+    const ropePresetBtn = cfgEls.find(e => e.dataset?.presetKey === 'rope');
+    const stdPresetBtn = cfgEls.find(e => e.dataset?.presetKey === 'std');
+    assert.ok(fixedPresetBtn && ropePresetBtn && stdPresetBtn, 'all three preset buttons render');
+    for (const [btn, expectedAnchor, expectedAug] of [
+        [fixedPresetBtn, 'Fixed Shot Keystone (固定机位防劣化)', 0.08],
+        [ropePresetBtn, 'Origin 1f (Global RoPE)', 0.08],
+        [stdPresetBtn, 'Off (Default)', 0.0],
+    ]) {
+        btn.onclick({ stopPropagation() {} });
+        assert.equal(cfgStudioNode.widgets.find(w => w.name === 'anchor_sink_mode').value, expectedAnchor);
+        assert.equal(cfgStudioNode.widgets.find(w => w.name === 'tail_noise_aug').value, expectedAug);
+        assert.equal(cfgStudioNode.widgets.find(w => w.name === 'spectral_clamp_strength').value, 0.55);
+        assert.equal(cfgStudioNode.widgets.find(w => w.name === 'dit_feature_guard').value, 0.55);
+        assert.equal(cfgStudioNode.widgets.find(w => w.name === 'ref_lighting_balance').value, 1.5);
+    }
+    const chip22 = cfgEls.find(e => e.dataset?.frames === '22');
+    assert.ok(chip22, '22-frame overlap chip renders');
+    chip22.onclick({ stopPropagation() {} });
+    assert.equal(cfgStudioNode.widgets.find(w => w.name === 'continuation_frames').value, '22');
+    const clamp55 = cfgEls.find(e => e.dataset?.spectralClamp === '0.55');
+    assert.ok(clamp55, '0.55 spectral clamp quick chip renders');
+    clamp55.onclick({ stopPropagation() {} });
+    assert.equal(cfgStudioNode.widgets.find(w => w.name === 'spectral_clamp_strength').value, 0.55);
+    const guard55 = cfgEls.find(e => e.dataset?.featureGuard === '0.55');
+    assert.ok(guard55, '0.55 DiT feature guard quick chip renders');
+    guard55.onclick({ stopPropagation() {} });
+    assert.equal(cfgStudioNode.widgets.find(w => w.name === 'dit_feature_guard').value, 0.55);
+    const refLight17 = cfgEls.find(e => e.dataset?.refLight === '1.7');
+    assert.ok(refLight17, '1.7 ref lighting tilt quick chip renders');
+    refLight17.onclick({ stopPropagation() {} });
+    assert.equal(cfgStudioNode.widgets.find(w => w.name === 'ref_lighting_balance').value, 1.7);
+    // Switching locale updates labels cleanly
+    currentLocale = 'en';
+    cfgStudioNode._syncConfigStudio();
+    assert.ok(!/[\u4e00-\u9fff]/.test(fixedPresetBtn.textContent), 'English mode must render pure English preset button');
+
+    // Test 10: Scene Cut (切镜新场景) rail pill, tree dashed edge, auto-resume, and reparent dropdown
+    currentLocale = 'zh';
+    let sceneClipsPayload = [
+        { clip_id: 's1', shot_tag: 'Scene 1', prompt: 'scene1', parent_clip_id: '', link_type: 'continue',
+          created_at: '2026-09-08 12:00:00', frames: 124, duration_seconds: 5.16, fps: 24, rating: 4, has_video: false },
+    ];
+    const origFetchApi = context.api.fetchApi;
+    const apiRequests = [];
+    context.api.fetchApi = async (url, init) => {
+        apiRequests.push({ url, init });
+        if (url.startsWith('/minimax/clip_bin/list')) {
+            return { ok: true, json: async () => ({ clips: sceneClipsPayload }) };
+        }
+        if (url === '/minimax/clip_bin/reparent') {
+            return { ok: true, json: async () => ({ ok: true }) };
+        }
+        return origFetchApi(url, init);
+    };
+    const beforeSceneEls = elements.length;
+    const sceneNode = {
+        id: 101,
+        type: 'MiniMaxClipBinTreePicker',
+        size: [720, 480],
+        addDOMWidget() {},
+        setSize() {},
+        widgets: [
+            { name: 'project_name', value: 'SceneProj' },
+            { name: 'mode', value: 'Auto (首段全新 / 后续自动接力)' },
+            { name: 'clip_selection', value: 's1' },
+            { name: 'filter_rating', value: 'All' },
+            { name: 'view_mode', value: 'Tree (关系树)' },
+            { name: 'scene_cut_after_id', value: '' },
+        ],
+    };
+    context.setupClipBinPickerWidget(sceneNode);
+    await drainTimers();
+    const sceneEls = elements.slice(beforeSceneEls);
+    // Virtual ghost placeholder starts as continuation of active clip s1
+    assert.ok(sceneNode._minimaxTreeScene.ghostNode, 'tree places virtual next-shot ghost placeholder');
+    assert.equal(sceneNode._minimaxTreeScene.ghostNode.spec.kind, 'continue', 'ghost starts as continuation of active clip');
+    assert.equal(sceneNode._minimaxTreeScene.ghostEdge?.from?.item?.id, 's1', 'ghost edge originates from active clip s1');
+
+    const cutBtn = sceneEls.find(e => e.className?.includes('minimax-seg-btn') && e.dataset?.modeKey === 'cut');
+    assert.ok(cutBtn, 'scene cut segmented button renders in rail');
+    cutBtn.onclick({ stopPropagation() {} });
+    assert.equal(sceneNode.widgets.find(w => w.name === 'clip_selection').value, 'initial', 'cut pill switches clip_selection to initial');
+    assert.equal(sceneNode.widgets.find(w => w.name === 'scene_cut_after_id').value, 's1', 'cut pill remembers preceding clip in scene_cut_after_id');
+    await drainTimers();
+    assert.equal(sceneNode._minimaxTreeScene.ghostNode.spec.kind, 'scene_cut', 'ghost switches to scene_cut preview');
+    assert.equal(sceneNode._minimaxTreeScene.ghostEdge?.isSceneCut, true, 'ghost edge renders dashed scene_cut connection from s1');
+    const initialBtn = sceneEls.find(e => e.className?.includes('minimax-seg-btn') && e.dataset?.modeKey === 'initial');
+    initialBtn.onclick({ stopPropagation() {} });
+    await drainTimers();
+    assert.equal(sceneNode._minimaxTreeScene.ghostNode.spec.kind, 'initial', 'initial pill switches ghost preview immediately');
+    assert.equal(sceneNode._minimaxTreeScene.ghostNode.row, 0, 'initial ghost placed cleanly on top row when newest-roots-top is active');
+    assert.equal(sceneNode._minimaxTreeScene.placed[0].row, 1, 'existing root shifts down one row below top initial ghost');
+    cutBtn.onclick({ stopPropagation() {} });
+    await drainTimers();
+    assert.equal(sceneNode._minimaxTreeScene.ghostNode.spec.kind, 'scene_cut', 'cut pill switches ghost back to scene_cut');
+    const cutSelectionInfo = sceneEls.find(e => e.className === 'minimax-clip-bin-selection-info');
+    assert.ok(cutSelectionInfo, 'selection info footer element exists');
+    assert.ok(htmlWrites.some(h => h.includes('minimax-lineage-badge scene-cut') && h.includes('Scene 1')), 'footer shows armed scene-cut banner referencing preceding Scene 1');
+
+    // Simulate newly saved Scene 2 child arriving after execution -> auto-resumes 'auto' continuation on s2
+    sceneClipsPayload = [
+        sceneClipsPayload[0],
+        { clip_id: 's2', shot_tag: 'Scene 2', prompt: 'scene2', parent_clip_id: 's1', link_type: 'scene_cut',
+          created_at: '2026-09-08 12:01:00', frames: 124, duration_seconds: 5.16, fps: 24, rating: 5, has_video: false },
+    ];
+    listeners.get('executed')?.({ detail: { node: '101', output: { clip_id: ['s2'] } } });
+    await drainTimers();
+    assert.equal(sceneNode.widgets.find(w => w.name === 'scene_cut_after_id').value, '', 'auto-resume clears armed scene_cut_after_id');
+    assert.equal(sceneNode.widgets.find(w => w.name === 'clip_selection').value, 's2', 'auto-resume selects newly created scene_cut child s2');
+    assert.ok(sceneNode._minimaxTreeScene.edges.some(e => e.isSceneCut && e.from?.item?.id === 's1' && e.toId === 's2'), 'tree records dashed scene_cut edge between s1 and s2');
+    assert.equal(sceneNode._minimaxTreeScene.ghostNode.spec.kind, 'continue', 'ghost updates to continue from new child s2');
+    assert.equal(sceneNode._minimaxTreeScene.ghostEdge?.from?.item?.id, 's2', 'ghost edge moves cleanly to s2');
+    sceneNode.onRemoved();
+    await drainTimers();
+    context.api.fetchApi = origFetchApi;
+
+    // Deck view also renders dashed ghost placeholder card with escaped metadata
+    assert.ok(elements.some(e => String(e.className || '').includes('ghost-next-card')), 'Deck renders ghost-next-card virtual placeholder');
+
+    // Test 11: Canvas safe bottom padding clears bottom-left minimap & bottom-right HUD
+    const tallClips = [];
+    for (let i = 1; i <= 8; i++) {
+        tallClips.push({
+            clip_id: `t_${i}`,
+            shot_tag: `Shot ${i}`,
+            prompt: `shot ${i}`,
+            parent_clip_id: i === 1 ? '' : 't_1',
+            created_at: `2026-09-08 12:0${i}:00`,
+            frames: 124,
+            duration_seconds: 5.16,
+            fps: 24,
+            rating: 4,
+            has_video: false,
+        });
+    }
+    const origFetchTall = context.api.fetchApi;
+    context.api.fetchApi = async (url) => {
+        if (url.startsWith('/minimax/clip_bin/list')) {
+            return { ok: true, json: async () => ({ clips: tallClips }) };
+        }
+        return origFetchTall(url);
+    };
+    const tallNode = {
+        id: 102,
+        type: 'MiniMaxClipBinTreePicker',
+        size: [980, 560],
+        addDOMWidget() {},
+        setSize() {},
+        widgets: [
+            { name: 'project_name', value: 'TallProj' },
+            { name: 'mode', value: 'Auto (首段全新 / 后续自动接力)' },
+            { name: 'clip_selection', value: 't_8' },
+            { name: 'filter_rating', value: 'All' },
+            { name: 'view_mode', value: 'Tree (关系树)' },
+        ],
+    };
+    context.setupClipBinPickerWidget(tallNode);
+    await drainTimers();
+    const insets = tallNode._minimaxGetCanvasSafeInsets(1.0);
+    assert.equal(insets.bottom, 116, 'tall tree with minimap reserves 116px bottom safe inset');
+    const snapRange = tallNode._minimaxGetCanvasSnapRange(1.0);
+    const maxCardY = Math.max(...tallNode._minimaxTreeScene.placed.map(p => p.y + 162));
+    const bottomMostCardScreenY = snapRange.minY + maxCardY;
+    assert.ok(bottomMostCardScreenY <= 560 - 96 - 16, `bottom-most card (${bottomMostCardScreenY}) must scroll cleanly above minimap (top=464)`);
+    tallNode.onRemoved();
+    await drainTimers();
+    context.api.fetchApi = origFetchTall;
+
+    // Test 12: Newer root clips render at top by default, toggleable via root sort button
+    const multiRootClips = [
+        { clip_id: 'root_old', shot_tag: 'Root Old', prompt: 'old', parent_clip_id: '', created_at: '2026-09-08 10:00:00', frames: 124, duration_seconds: 5.16, fps: 24, rating: 4, has_video: false },
+        { clip_id: 'child_old_1', shot_tag: 'Child Old 1', prompt: 'c1', parent_clip_id: 'root_old', created_at: '2026-09-08 10:01:00', frames: 124, duration_seconds: 5.16, fps: 24, rating: 4, has_video: false },
+        { clip_id: 'root_new', shot_tag: 'Root New', prompt: 'new', parent_clip_id: '', created_at: '2026-09-08 12:00:00', frames: 124, duration_seconds: 5.16, fps: 24, rating: 5, has_video: false },
+    ];
+    const origFetchSort = context.api.fetchApi;
+    context.api.fetchApi = async (url) => {
+        if (url.startsWith('/minimax/clip_bin/list')) {
+            return { ok: true, json: async () => ({ clips: multiRootClips }) };
+        }
+        return origFetchSort(url);
+    };
+    const beforeSortEls = elements.length;
+    const sortNode = {
+        id: 103,
+        type: 'MiniMaxClipBinTreePicker',
+        size: [980, 560],
+        addDOMWidget() {},
+        setSize() {},
+        widgets: [
+            { name: 'project_name', value: 'SortProj' },
+            { name: 'mode', value: 'Auto (首段全新 / 后续自动接力)' },
+            { name: 'clip_selection', value: 'latest' },
+            { name: 'filter_rating', value: 'All' },
+            { name: 'view_mode', value: 'Tree (关系树)' },
+        ],
+    };
+    context.setupClipBinPickerWidget(sortNode);
+    await drainTimers();
+    const sortEls = elements.slice(beforeSortEls);
+    const sortBtn = sortEls.find(e => e.dataset?.sortToggle === 'roots');
+    assert.ok(sortBtn, 'root sort toggle button renders in bottom-right canvas HUD');
+    assert.ok(sortBtn.className.includes('minimax-hud-toggle-on'), 'newest-roots-top is active by default');
+    assert.ok(sortBtn.innerText.includes('新片头'), 'HUD sort button shows newest-roots label by default');
+    const rowOf = (id) => sortNode._minimaxTreeScene.placed.find(p => p.item.id === id)?.row;
+    assert.ok(rowOf('root_new') < rowOf('root_old'), 'newer root renders above older root by default');
+    sortBtn.onclick({ stopPropagation() {} });
+    await drainTimers();
+    assert.equal(sortNode.properties.clip_bin_root_sort_desc, false, 'toggling sort persists root sort preference');
+    assert.ok(!sortBtn.className.includes('minimax-hud-toggle-on'), 'toggling sort clears active HUD highlight');
+    assert.ok(sortBtn.innerText.includes('早片头'), 'HUD sort button updates label to oldest-roots');
+    assert.ok(rowOf('root_old') < rowOf('root_new'), 'toggling sort places older root above newer root');
+    // Switching to Fresh Initial mode follows root sort order for the standalone ghost placeholder too
+    const initialSortBtn = sortEls.find(e => e.className?.includes('minimax-seg-btn') && e.dataset?.modeKey === 'initial');
+    initialSortBtn.onclick({ stopPropagation() {} });
+    await drainTimers();
+    assert.equal(sortNode._minimaxTreeScene.ghostNode.row, 2, 'initial ghost goes to bottom row when oldest-roots-top is active');
+    sortBtn.onclick({ stopPropagation() {} });
+    await drainTimers();
+    assert.equal(sortNode._minimaxTreeScene.ghostNode.row, 0, 'initial ghost moves to row 0 when newest-roots-top is toggled back on');
+    assert.equal(rowOf('root_new'), 1, 'newest existing root shifts directly below top initial ghost');
+    assert.equal(rowOf('root_old'), 2, 'older existing root shifts to row 2 below newest root');
+    sortNode.onRemoved();
+    await drainTimers();
+    context.api.fetchApi = origFetchSort;
+
+    // Test 12: the tree fits itself only for new clips, project changes and Clear All
+    currentLocale = 'en';
+    const make = (n, parent) => ({ clip_id: `c${n}`, shot_tag: `Shot ${n}`, parent_clip_id: parent, size_bytes: 1048576,
+        created_at: `2026-09-08 12:00:${String(n).padStart(2, '0')}`, frames: 124, fps: 24, rating: 3 });
+    const bins = { P: [make(1, '')], Q: [make(50, '')] };
+    const cleared = [];
+    let clearReply = body => {
+        bins[body.project] = bins[body.project].filter(c => !body.clip_ids.includes(c.clip_id));
+        return { status: 200, body: { success: true, deleted: body.clip_ids, failed: [] } };
+    };
+    context.api.fetchApi = async (url, options) => {
+        if (options) {
+            const body = JSON.parse(options.body);
+            cleared.push(body);
+            const reply = clearReply(body);
+            return { ok: reply.status === 200, status: reply.status, json: async () => reply.body };
+        }
+        return { ok: true, json: async () => ({ clips: [...bins[new URL(url, 'http://x').searchParams.get('project')]] }) };
+    };
+    const observers = [];
+    context.ResizeObserver = class { constructor(fn) { observers.push(fn); } observe() {} disconnect() {} };
+    let question = '', answer = false, notice = '';
+    context.confirm = text => { question = text; return answer; };
+    const beforeFit = elements.length;
+    const fitNode = { id: 104, type: 'MiniMaxClipBinTreePicker', size: [1060, 620], addDOMWidget() {}, setSize() {}, notify: text => { notice = text; },
+        widgets: Object.entries({ project_name: 'P', mode: 'Auto (首段全新 / 后续自动接力)', clip_selection: 'latest', filter_rating: 'All',
+            export_start_clip_id: '', branch_cut_frames: 0, scene_cut_after_id: '', view_mode: 'Tree (关系树)' }).map(([name, value]) => ({ name, value })) };
+    const widget = name => fitNode.widgets.find(w => w.name === name);
+    context.setupClipBinPickerWidget(fitNode);
+    await drainTimers();
+    const fitEls = elements.slice(beforeFit);
+    const zoomLabel = fitEls.find(e => /^\d+%$/.test(e.innerText || ''));
+    const treeBox = fitEls.find(e => e.className === 'minimax-clip-bin-tree-container');
+    const zoomIn = fitEls.find(e => e.title === 'Zoom in');
+    const reload = async () => { fitNode._minimaxReloadClips(); await drainTimers(); };
+    const fitted = zoomLabel.innerText;
+    zoomIn.onclick();
+    const manual = zoomLabel.innerText;
+    assert.notEqual(manual, fitted);
+    bins.P[0].rating = 5;
+    widget('clip_selection').callback('latest');
+    await reload();
+    assert.equal(zoomLabel.innerText, manual, 'refreshing, rating and selecting keep the user zoom');
+    bins.P.unshift(make(2, 'c1'));
+    await reload();
+    assert.notEqual(zoomLabel.innerText, manual, 'a new clip fits the tree');
+    treeBox.clientWidth = 0;
+    const hiddenZoom = zoomLabel.innerText;
+    for (let n = 3; n < 30; n++) bins.P.unshift(make(n, `c${n - 1}`));
+    await reload();
+    assert.equal(zoomLabel.innerText, hiddenZoom, 'a hidden tree waits');
+    treeBox.clientWidth = 780;
+    observers.at(-1)();
+    assert.equal(zoomLabel.innerText, '35%', 'the waiting fit runs when shown, no smaller than 35%');
+    zoomIn.onclick();
+    observers.at(-1)();
+    assert.notEqual(zoomLabel.innerText, '35%', 'later resizes keep the user zoom');
+
+    // Test 13: Clear All asks first, sends only the confirmed clips, and drops the deleted parent
+    const clearBtn = fitNode._minimaxClearAllBtn;
+    assert.equal(clearBtn.disabled, false);
+    await clearBtn.onclick();
+    await drainTimers();
+    assert.equal(question, "Delete all 29 clips in P (29 MB)? This can't be undone.");
+    assert.equal(cleared.length, 0, 'cancelling sends nothing');
+    answer = true;
+    const working = clearReply;
+    clearReply = () => ({ status: 409, body: { success: false, error: 'busy' } });
+    widget('clip_selection').value = 'c7';
+    await clearBtn.onclick();
+    await drainTimers();
+    assert.match(notice, /Nothing was deleted/);
+    assert.equal(widget('clip_selection').value, 'c7', 'a refused request changes nothing');
+    clearReply = body => {
+        bins.P = bins.P.filter(c => c.clip_id === 'c1');
+        return { status: 200, body: { success: false, deleted: body.clip_ids.filter(id => id !== 'c1'), failed: ['c1'] } };
+    };
+    await clearBtn.onclick();
+    await drainTimers();
+    assert.equal(notice, 'Deleted 28 of 29 clips in P. These could not be deleted and are still listed: c1');
+    assert.equal(clearBtn.disabled, false);
+    clearReply = working;
+    Object.assign(widget('mode'), { value: 'Strict Chaining (必须接力指定或最新镜头)' });
+    widget('clip_selection').value = widget('export_start_clip_id').value = 'c1';
+    widget('branch_cut_frames').value = 73;
+    await clearBtn.onclick();
+    await drainTimers();
+    assert.deepEqual(['clip_selection', 'export_start_clip_id', 'branch_cut_frames', 'scene_cut_after_id'].map(n => widget(n).value), ['latest', '', 0, '']);
+    assert.ok(widget('mode').value.startsWith('Auto'), 'the next render may start a fresh clip');
+    assert.equal(clearBtn.disabled, true, 'nothing left to clear');
+    assert.equal(widget('project_name').value, 'P');
+    assert.equal(bins.Q.length, 1);
+    fitNode.onRemoved();
+    await drainTimers();
+    context.api.fetchApi = origFetchSort;
+
+    console.log('PASS: gallery/modal/tree metadata escaping, node subscription cleanup, export-only isolation, saver context sync, and zh/en locale switching');
+})().catch(error => { console.error(error); process.exitCode = 1; });

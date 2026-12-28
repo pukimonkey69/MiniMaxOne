@@ -1,0 +1,4727 @@
+import { app } from "./owner.mjs";
+import { api } from "../../../scripts/api.js";
+
+/**
+ * MiniMax H3 Clip Bin - Visual Non-Linear Timeline & Interactive Card Deck Extension.
+ *
+ * Implements:
+ * - Horizontal carousel of clip cards directly inside MiniMaxClipBinPicker node.
+ * - Thumbnail previews (First Frame & Tail Handover Frame).
+ * - Interactive 5-star ratings with real-time API persistence.
+ * - Click-to-select active continuation source (highlights card, syncs clip_selection widget).
+ * - Special Auto / Initial mode card.
+ * - Auto-refresh on generation completion.
+ */
+
+function escapeHTML(value) {
+    return String(value ?? "").replace(/[&<>"']/g, char => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    })[char]);
+}
+
+const H3_FRAME_PER_TOKEN = [1, 4, 4, 4, 4];
+
+function computeClipCutPoints(clip) {
+    if (!clip) return [];
+    const fps = Number(clip.fps) > 0 ? Number(clip.fps) : 24;
+    const startStep = Number(clip.minimax_video_start_step || 0);
+    const prefix = Math.max(0, Number(clip.minimax_prefix_frames || 0));
+    let totalSteps = Array.isArray(clip.video_shape) && clip.video_shape.length >= 3
+        ? Number(clip.video_shape[2])
+        : 0;
+    if (!(totalSteps > 2)) {
+        const approxFull = Number(clip.latent_frames || 0) > 0
+            ? Number(clip.latent_frames)
+            : (Number(clip.frames || 0) + prefix);
+        if (!(approxFull > 5)) return [];
+        let cov = 0;
+        let k = 0;
+        while (cov < approxFull && k < 512) {
+            cov += H3_FRAME_PER_TOKEN[(startStep + k) % 5];
+            k += 1;
+        }
+        totalSteps = k;
+    }
+    const points = [];
+    let covered = 0;
+    for (let i = 0; i < totalSteps; i++) {
+        covered += H3_FRAME_PER_TOKEN[(startStep + i) % 5];
+        const endSteps = i + 1;
+        const isEnd = endSteps === totalSteps;
+        if ((startStep + endSteps) % 5 === 2 || isEnd) {
+            const bodyFrames = covered - prefix;
+            if (bodyFrames > 0) {
+                points.push({
+                    bodyFrames,
+                    endSteps,
+                    endFrames: covered,
+                    sec: bodyFrames / fps,
+                    isEnd,
+                });
+            }
+        }
+    }
+    return points;
+}
+
+function snapCutPointForSeconds(points, targetSec) {
+    if (!Array.isArray(points) || points.length === 0) return null;
+    let best = points[points.length - 1];
+    let bestDiff = Infinity;
+    for (const pt of points) {
+        const diff = Math.abs(pt.sec - targetSec);
+        if (diff < bestDiff) {
+            bestDiff = diff;
+            best = pt;
+        }
+    }
+    return best;
+}
+
+const I18N = {
+    zh: {
+        projectBarTitle: "📁 项目库",
+        switchProjectTitle: "切换到项目库: {name}",
+        newProjectPlaceholder: "新项目名...",
+        createAndSwitch: "创建并切换",
+        newProjectBtn: "+ 新建",
+        newProjectTitle: "新建项目库",
+        projTriggerTitle: "点击切换或新建项目库",
+        projCount: "{count} 镜头",
+        projLibrary: "项目库",
+        sectionMode: "续写模式",
+        modeAutoLabel: "自动续写",
+        modeCutLabel: "切镜新场景",
+        modeInitialLabel: "独立新片头",
+        modeStrictLabel: "严格接力",
+        modeAutoTitle: "空库时新建首段，有素材时自动接力最新镜头",
+        modeCutTitle: "不继承上一段画面，紧接在当前选中镜头后开拍新场景（拍完自动切回自动续写）",
+        modeInitialTitle: "彻底断开前置关联，另起一段无上下文的独立新片头",
+        modeStrictTitle: "必须从当前选中镜头接力，无素材时报错",
+        sectionViewFilter: "视图与筛选",
+        viewTree: "关系树",
+        viewTreeTitle: "分支血缘故事板视图",
+        viewDeck: "卡片流",
+        viewDeckTitle: "横向卡片流视图",
+        searchPlaceholder: "搜索标签 / 提示词...",
+        ratingAll: "全部",
+        ratingAllTitleValue: "全部 (1-5 ⭐)",
+        rating3TitleValue: "3 星及以上 (⭐⭐⭐+)",
+        rating4TitleValue: "4 星及以上 (⭐⭐⭐⭐+)",
+        rating5TitleValue: "仅 5 星 (⭐⭐⭐⭐⭐)",
+        ratingOnlyTitle: "仅显示 {value}",
+        focusMainline: "仅看当前主线",
+        focusMainlineTitle: "仅展示当前选中镜头的血缘主线，隐藏无关分支",
+        sortRootsNewest: "↓ 新片头",
+        sortRootsOldest: "↑ 早片头",
+        sortNewestRootsTitle: "切换独立片头排序：最新片头置顶 / 按时间顺序从上往下",
+        advPathPlaceholder: "外部 Clip 目录路径...",
+        btnRefresh: "刷新",
+        btnRefreshTitle: "刷新素材库",
+        btnRescan: "索引",
+        btnRescanBusy: "扫描…",
+        btnRescanTitle: "重新扫描磁盘并重建当前项目索引",
+        btnPath: "路径",
+        btnPathTitle: "展开或收起外部物理路径覆盖",
+        hudFocus: "🎯 聚焦",
+        hudFocusTitle: "居中聚焦到当前选中镜头",
+        hudFit: "⛶ 全览",
+        hudFitTitle: "缩放适配以完整查看整棵树",
+        hudZoomOutTitle: "缩小",
+        hudZoomResetTitle: "重置为 100% 缩放",
+        hudZoomInTitle: "放大",
+        canvasBtnDetail: "详情",
+        canvasBtnStart: "起点",
+        canvasBtnStartPinned: "⚑ 起点",
+        canvasActiveBadge: "当前",
+        toastRestoreFullChain: "已恢复全链导出",
+        toastSetExportStart: "已设导出起点 · {tag}",
+        toastDeleted: "已删除 · {tag}",
+        toastRated: "{tag} 已评为 {star}★",
+        toastSelected: "已选中 · {tag}",
+        shotFallback: "镜头",
+        clearAllBtn: "全部清空",
+        clearAllTitle: "删除当前项目中所有已保存的镜头",
+        confirmClearAll: "确定删除 {project} 中的全部 {count} 个镜头（{size}）吗？此操作无法撤销。",
+        confirmClearOne: "确定删除 {project} 中的 1 个镜头（{size}）吗？此操作无法撤销。",
+        clearAllBusy: "未删除任何镜头：ComfyUI 正在渲染或仍有排队任务，请等队列完成后再试。",
+        clearAllDone: "已清空 {project}，删除镜头数：{deleted}。",
+        clearAllFailed: "已删除 {project} 中 {count} 个镜头里的 {deleted} 个。以下镜头无法删除，仍保留在列表中：{ids}",
+        confirmDeleteClip: "确定彻底删除镜头 \"{tag}\" 及其媒体文件吗？\n此操作无法撤销。",
+        selectedClipPrefix: "选中镜头",
+        clearStartBtn: "↺ 恢复全链",
+        clearStartTitle: "清除自定义导出起点，恢复从根镜头到终点的完整主线",
+        exportOnlyBtn: "🎬 仅导出",
+        exportOnlySingle: "🎬 仅导出 (单段)",
+        exportOnlyMulti: "🎬 仅导出 ({count}段)",
+        exportOnlyTitleDefault: "仅运行下游「Clip Bin Lineage Decode」导出当前所选主线/区间，绝对不触发采样器",
+        exportOnlyTitleActive: "仅运行下游「Clip Bin Lineage Decode」导出当前{mode} ({count}段 · ~{sec}s)，绝对不触发采样器",
+        exportOnlyTitleInitial: "当前处于「全新首段」模式，请先切换为已有镜头后再导出",
+        exportOnlyTitleEmpty: "当前项目暂无可导出的镜头",
+        exportSubmitting: "⏳ 提交中...",
+        exportQueued: "✅ 已入队",
+        exportNoDecoder: "⚠ 未连导出节点",
+        exportNoDecoderTitle: "请先将本节点的 lineage 端口连接到「Clip Bin Lineage Decode」节点",
+        exportNoGraphTitle: "当前画布不可用，无法提交导出",
+        exportFailed: "❌ 导出失败",
+        lineageModeSingle: "单段(含Halo)",
+        lineageModeRange: "区间",
+        lineageModeFull: "全链",
+        lineageStats: "({count}段 · ~{sec}s)",
+        initialSelectionLabel: "✨ 独立新片头 (无历史上下文)",
+        sceneCutSelectionBadge: "✂️ 切镜新场景",
+        sceneCutSelectionLabel: "将在 \"{tag}\" 之后全新生成（不继承画面，拍完自动恢复接力）",
+        sceneCutNoTargetToast: "当前库为空，已直接设为全新首段",
+        sceneCutAutoSwitchedToast: "已生成切镜 \"{tag}\"，自动切回连续接力",
+        treeEdgeSceneCutBadge: "✂️ 切镜",
+        deckSceneCutFrom: "✂️ 切镜自: {id}",
+        modalEditOrderLabel: "剪辑串联 (切镜前后关系):",
+        modalOrderStandalone: "🌱 独立开篇 (不接在前镜头后)",
+        modalOrderAfterClip: "✂️ 切镜接在 [{tag}] 之后",
+        modalReparentToast: "已更新剪辑前后关系",
+        modalReparentErrorToast: "更新关联失败",
+        starTitle: "评级: {star} 星 (点击修改)",
+        modalCloseTitle: "关闭 (Esc)",
+        modalMetaTitle: "镜头属性看板",
+        modalProjectLabel: "归属项目:",
+        modalSpecsLabel: "规格参数:",
+        modalSpecsValue: "{frames} 帧 | {sec} 秒 ({fps} fps)",
+        modalCreatedLabel: "生成时间:",
+        modalUnknown: "未知",
+        modalRatingLabel: "品质评级:",
+        modalParentLabel: "父镜头血缘:",
+        modalPromptLabel: "正向描述词 (Prompt):",
+        modalCopyPromptBtn: "📋 复制提示词",
+        modalCopyPromptDone: "✅ 已复制",
+        modalCopyPromptFail: "❌ 复制失败",
+        modalSelectBtn: "🎯 设为当前接力源",
+        modalBranchBtnDefault: "✂️ 从当前画面续写",
+        modalBranchBtnAt: "✂️ 从 {sec}s 处续写",
+        modalCloseBtn: "关闭",
+        modalDeleteBtn: "🗑️ 删除镜头",
+        branchCutLabel: "下一段从哪接续",
+        branchCutResetBtn: "↺ 回到片尾",
+        branchCutAtEnd: "片尾 (完整 {sec}s)",
+        branchCutAtMid: "{sec}s 处接续（舍弃后 {drop}s）",
+        toastBranchCut: "已定在 {sec}s 处接续 · {tag}",
+        toastBranchReset: "已恢复从片尾接续",
+        errBackendOffline: "未连接到后台服务或素材库为空 (HTTP {status})",
+        deckActiveBadge: "当前接力源",
+        deckAutoTitle: "✨ Auto / 自动最新",
+        deckAutoMetrics: "首段开辟 / 持续自动",
+        deckAutoLineage: "自动识别上下文 | 续写最新片段",
+        deckInitialTitle: "✨ 全新首段",
+        deckInitialLineage: "无历史上下文（Auto 模式）",
+        deckEmpty: "素材库暂无片段，执行生成后将自动收入...",
+        deckPlayBadgeTitle: "点击全屏视听播放",
+        deckPlayTitle: "视听播放",
+        deckDeleteTitle: "删除该镜头及磁盘文件",
+        deckFramesUnit: "{frames}帧",
+        deckDerivedFrom: "↳ 衍生自: {id}",
+        deckParentTitle: "父镜头: {id}",
+        treeEmpty: "当前项目暂无镜头，执行一次生成后会自动呈现故事板血缘树",
+        ghostBadgeContinue: "⏳ 即将生成 · 续写",
+        ghostTitleContinue: "续写下一段",
+        ghostSubContinue: "无缝接力「{tag}」片尾",
+        ghostBadgeBranch: "⏳ 即将生成 · ✂️ {sec}s",
+        ghostTitleBranch: "分叉新支线",
+        ghostSubBranch: "从「{tag}」{sec}s 处分叉",
+        ghostBadgeCut: "⏳ 即将生成 · 切镜",
+        ghostTitleCut: "新场景首镜",
+        ghostSubCut: "零继承 · 紧接「{tag}」后",
+        ghostBadgeInitial: "⏳ 即将生成 · 新片头",
+        ghostTitleInitial: "独立新片头",
+        ghostSubInitial: "零上下文 · 另起新主线",
+        ghostBadgeBlocked: "⚠ 缺少源镜头",
+        ghostTitleBlocked: "无法严格接力",
+        ghostSubBlocked: "请先切换为自动/切镜，或先生成首段",
+        ghostHintContinue: "执行队列后将落盘于此",
+        ghostHintCut: "拍完自动切回连续接力",
+        ghostHintInitial: "与现有分支互不干扰",
+        ghostHintBlocked: "当前库空 · 执行将报错",
+    },
+    en: {
+        projectBarTitle: "📁 Project",
+        switchProjectTitle: "Switch to project: {name}",
+        newProjectPlaceholder: "New project name...",
+        createAndSwitch: "Create & switch",
+        newProjectBtn: "+ New",
+        newProjectTitle: "Create new project",
+        projTriggerTitle: "Click to switch or create project",
+        projCount: "{count} clips",
+        projLibrary: "Projects",
+        sectionMode: "Continuation",
+        modeAutoLabel: "Auto Continue",
+        modeCutLabel: "New Scene Cut",
+        modeInitialLabel: "Independent Root",
+        modeStrictLabel: "Strict Chain",
+        modeAutoTitle: "Start fresh when empty, or auto-continue from the latest clip",
+        modeCutTitle: "Start a fresh shot ordered cleanly after the selected clip (auto-resumes chaining after generating)",
+        modeInitialTitle: "Generate a brand-new standalone root clip disconnected from previous shots",
+        modeStrictTitle: "Require continuation from the selected/latest clip (errors if empty)",
+        sectionViewFilter: "View & Filter",
+        viewTree: "Tree",
+        viewTreeTitle: "Branch lineage storyboard tree view",
+        viewDeck: "Deck",
+        viewDeckTitle: "Horizontal card deck view",
+        searchPlaceholder: "Search tag / prompt...",
+        ratingAll: "All",
+        ratingAllTitleValue: "All (1-5 ⭐)",
+        rating3TitleValue: "3+ ⭐ (⭐⭐⭐+)",
+        rating4TitleValue: "4+ ⭐ (⭐⭐⭐⭐+)",
+        rating5TitleValue: "5 ⭐ (⭐⭐⭐⭐⭐)",
+        ratingOnlyTitle: "Show only {value}",
+        focusMainline: "Mainline Only",
+        focusMainlineTitle: "Show only the active lineage path and hide unrelated branches",
+        sortRootsNewest: "↓ Newest",
+        sortRootsOldest: "↑ Oldest",
+        sortNewestRootsTitle: "Toggle standalone root order: newest roots at top vs chronological",
+        advPathPlaceholder: "External clip folder path...",
+        btnRefresh: "Refresh",
+        btnRefreshTitle: "Refresh clip bin",
+        btnRescan: "Rescan",
+        btnRescanBusy: "Scan…",
+        btnRescanTitle: "Rescan disk and rebuild current project index",
+        btnPath: "Path",
+        btnPathTitle: "Toggle external physical path override",
+        hudFocus: "🎯 Focus",
+        hudFocusTitle: "Center on the active clip",
+        hudFit: "⛶ Fit",
+        hudFitTitle: "Zoom to fit the entire tree",
+        hudZoomOutTitle: "Zoom out",
+        hudZoomResetTitle: "Reset zoom to 100%",
+        hudZoomInTitle: "Zoom in",
+        canvasBtnDetail: "Info",
+        canvasBtnStart: "Start",
+        canvasBtnStartPinned: "⚑ Start",
+        canvasActiveBadge: "Active",
+        toastRestoreFullChain: "Restored full-chain export",
+        toastSetExportStart: "Export start · {tag}",
+        toastDeleted: "Deleted · {tag}",
+        toastRated: "{tag} rated {star}★",
+        toastSelected: "Selected · {tag}",
+        shotFallback: "Shot",
+        clearAllBtn: "Clear All",
+        clearAllTitle: "Delete every saved clip in the selected project",
+        confirmClearAll: "Delete all {count} clips in {project} ({size})? This can't be undone.",
+        confirmClearOne: "Delete the 1 clip in {project} ({size})? This can't be undone.",
+        clearAllBusy: "Nothing was deleted: ComfyUI is rendering or has queued jobs. Try again when the queue is empty.",
+        clearAllDone: "Cleared {project}. Clips deleted: {deleted}.",
+        clearAllFailed: "Deleted {deleted} of {count} clips in {project}. These could not be deleted and are still listed: {ids}",
+        confirmDeleteClip: "Permanently delete clip \"{tag}\" and its media files?\nThis action cannot be undone.",
+        selectedClipPrefix: "Selected",
+        clearStartBtn: "↺ Full Chain",
+        clearStartTitle: "Clear custom export start and restore full lineage from root",
+        exportOnlyBtn: "🎬 Export Only",
+        exportOnlySingle: "🎬 Export Only (1 clip)",
+        exportOnlyMulti: "🎬 Export Only ({count} clips)",
+        exportOnlyTitleDefault: "Run downstream Clip Bin Lineage Decode only — never triggers the sampler",
+        exportOnlyTitleActive: "Run downstream Clip Bin Lineage Decode for {mode} ({count} clips · ~{sec}s) without triggering the sampler",
+        exportOnlyTitleInitial: "Fresh Initial mode active — select an existing clip before exporting",
+        exportOnlyTitleEmpty: "No clips available to export in this project",
+        exportSubmitting: "⏳ Queueing...",
+        exportQueued: "✅ Queued",
+        exportNoDecoder: "⚠ No Decoder",
+        exportNoDecoderTitle: "Connect this node's lineage output to Clip Bin Lineage Decode first",
+        exportNoGraphTitle: "Canvas graph unavailable for export",
+        exportFailed: "❌ Failed",
+        lineageModeSingle: "Single (Halo)",
+        lineageModeRange: "Range",
+        lineageModeFull: "Full",
+        lineageStats: "({count} clips · ~{sec}s)",
+        initialSelectionLabel: "✨ Independent Root (No Prior Context)",
+        sceneCutSelectionBadge: "✂️ New Scene Cut",
+        sceneCutSelectionLabel: "Fresh shot after \"{tag}\" (no latent carryover; auto-resumes chaining after run)",
+        sceneCutNoTargetToast: "Project empty — armed as initial clip",
+        sceneCutAutoSwitchedToast: "Scene cut \"{tag}\" saved — auto-resumed continuation",
+        treeEdgeSceneCutBadge: "✂️ Cut",
+        deckSceneCutFrom: "✂️ Cut from: {id}",
+        modalEditOrderLabel: "Timeline Order (Scene Cut):",
+        modalOrderStandalone: "🌱 Standalone Root (No Preceding Clip)",
+        modalOrderAfterClip: "✂️ Cut after [{tag}]",
+        modalReparentToast: "Updated timeline order",
+        modalReparentErrorToast: "Failed to update link",
+        starTitle: "Rating: {star} stars (click to update)",
+        modalCloseTitle: "Close (Esc)",
+        modalMetaTitle: "Clip Details",
+        modalProjectLabel: "Project:",
+        modalSpecsLabel: "Specs:",
+        modalSpecsValue: "{frames} frames | {sec}s ({fps} fps)",
+        modalCreatedLabel: "Created:",
+        modalUnknown: "Unknown",
+        modalRatingLabel: "Rating:",
+        modalParentLabel: "Parent Clip:",
+        modalPromptLabel: "Prompt:",
+        modalCopyPromptBtn: "📋 Copy Prompt",
+        modalCopyPromptDone: "✅ Copied",
+        modalCopyPromptFail: "❌ Copy Failed",
+        modalSelectBtn: "🎯 Set as Active Source",
+        modalBranchBtnDefault: "✂️ Continue from Here",
+        modalBranchBtnAt: "✂️ Continue from {sec}s",
+        modalCloseBtn: "Close",
+        modalDeleteBtn: "🗑️ Delete Clip",
+        branchCutLabel: "Continue Next Clip From",
+        branchCutResetBtn: "↺ End",
+        branchCutAtEnd: "End (full {sec}s)",
+        branchCutAtMid: "At {sec}s (drop last {drop}s)",
+        toastBranchCut: "Branch from {sec}s · {tag}",
+        toastBranchReset: "Restored continuation from clip end",
+        errBackendOffline: "Backend unavailable or clip bin empty (HTTP {status})",
+        deckActiveBadge: "Active Source",
+        deckAutoTitle: "✨ Auto / Latest",
+        deckAutoMetrics: "Initial / Auto-Continue",
+        deckAutoLineage: "Auto Context | Continue Latest Clip",
+        deckInitialTitle: "✨ Fresh Initial",
+        deckInitialLineage: "No prior context (Auto mode)",
+        deckEmpty: "No clips yet — run a generation to populate this project...",
+        deckPlayBadgeTitle: "Open fullscreen A/V preview",
+        deckPlayTitle: "Play A/V preview",
+        deckDeleteTitle: "Delete clip and disk files",
+        deckFramesUnit: "{frames}f",
+        deckDerivedFrom: "↳ Parent: {id}",
+        deckParentTitle: "Parent clip: {id}",
+        treeEmpty: "No clips in this project yet — run a generation to build the storyboard tree",
+        ghostBadgeContinue: "⏳ Next · Continue",
+        ghostTitleContinue: "Next Continuation",
+        ghostSubContinue: "Seamlessly follows \"{tag}\" tail",
+        ghostBadgeBranch: "⏳ Next · ✂️ {sec}s",
+        ghostTitleBranch: "Mid-Clip Branch",
+        ghostSubBranch: "Branch from \"{tag}\" at {sec}s",
+        ghostBadgeCut: "⏳ Next · Cut",
+        ghostTitleCut: "New Scene Shot",
+        ghostSubCut: "Zero carryover · After \"{tag}\"",
+        ghostBadgeInitial: "⏳ Next · Root",
+        ghostTitleInitial: "Standalone Root",
+        ghostSubInitial: "Fresh context · Separate storyline",
+        ghostBadgeBlocked: "⚠ No Source Clip",
+        ghostTitleBlocked: "Strict Chain Blocked",
+        ghostSubBlocked: "Switch to Auto or New Scene Cut first",
+        ghostHintContinue: "Will appear here after Queue",
+        ghostHintCut: "Auto-resumes chaining after run",
+        ghostHintInitial: "Independent from existing branches",
+        ghostHintBlocked: "Bin empty · Queue will error",
+    },
+};
+
+function getComfyLocale() {
+    let raw = null;
+    try {
+        raw = app?.extensionManager?.setting?.get?.("Comfy.Locale");
+    } catch (_) {}
+    if (!raw) {
+        try {
+            raw = app?.ui?.settings?.getSettingValue?.("Comfy.Locale");
+        } catch (_) {}
+    }
+    if (!raw && typeof document !== "undefined") {
+        raw = document.documentElement?.lang;
+    }
+    if (!raw && typeof navigator !== "undefined") {
+        raw = navigator.language;
+    }
+    return String(raw || "en").toLowerCase().startsWith("zh") ? "zh" : "en";
+}
+
+function t(key, vars = null) {
+    const lang = getComfyLocale();
+    let str = (I18N[lang] && I18N[lang][key] !== undefined)
+        ? I18N[lang][key]
+        : (I18N.en[key] ?? key);
+    if (vars && typeof vars === "object") {
+        for (const [k, v] of Object.entries(vars)) {
+            str = str.replaceAll(`{${k}}`, String(v ?? ""));
+        }
+    }
+    return str;
+}
+
+async function runLineageExportOnly(sourceNode) {
+    const graph = sourceNode?.graph || app?.graph;
+    if (!graph || !Array.isArray(graph._nodes)) {
+        return { ok: false, reason: "graph_unavailable" };
+    }
+    const linksMap = graph.links || {};
+    const nodeById = new Map(graph._nodes.map(n => [n.id, n]));
+
+    // 1. Find downstream MiniMaxClipBinLineageDecode nodes connected to sourceNode
+    const lineageDecoders = [];
+    for (const out of (sourceNode.outputs || [])) {
+        for (const lid of (out.links || [])) {
+            const link = linksMap[lid];
+            if (!link) continue;
+            const target = nodeById.get(link.target_id);
+            if (target && target.type === "MiniMaxClipBinLineageDecode") {
+                lineageDecoders.push(target);
+            }
+        }
+    }
+    if (lineageDecoders.length === 0) {
+        return { ok: false, reason: "no_lineage_decoder" };
+    }
+
+    // 2. Walk downstream from lineageDecoders to collect all export pipeline & sink nodes
+    const exportDownstreamIds = new Set();
+    const downQueue = [...lineageDecoders];
+    while (downQueue.length > 0) {
+        const cur = downQueue.shift();
+        if (!cur || exportDownstreamIds.has(cur.id)) continue;
+        exportDownstreamIds.add(cur.id);
+        for (const out of (cur.outputs || [])) {
+            for (const lid of (out.links || [])) {
+                const link = linksMap[lid];
+                if (!link) continue;
+                const target = nodeById.get(link.target_id);
+                if (target && !exportDownstreamIds.has(target.id)) {
+                    downQueue.push(target);
+                }
+            }
+        }
+    }
+
+    // 3. Walk upstream from all exportDownstreamIds to collect all required upstream nodes
+    const exportNodeIds = new Set();
+    const upQueue = [...exportDownstreamIds].map(id => nodeById.get(id)).filter(Boolean);
+    while (upQueue.length > 0) {
+        const cur = upQueue.shift();
+        if (!cur || exportNodeIds.has(cur.id)) continue;
+        exportNodeIds.add(cur.id);
+        for (const inp of (cur.inputs || [])) {
+            if (inp.link == null) continue;
+            const link = linksMap[inp.link];
+            if (!link) continue;
+            const origin = nodeById.get(link.origin_id);
+            if (origin && !exportNodeIds.has(origin.id)) {
+                upQueue.push(origin);
+            }
+        }
+    }
+
+    // 4. Preserve virtual SetNode -> GetNode providers (e.g. kjnodes vedio_vae / audio_vae)
+    const neededGetNames = new Set();
+    for (const id of exportNodeIds) {
+        const n = nodeById.get(id);
+        if (n && typeof n.type === "string" && (n.type === "GetNode" || n.type.endsWith("GetNode"))) {
+            const varName = n.widgets?.[0]?.value ?? n.widgets_values?.[0];
+            if (varName != null && String(varName).trim()) {
+                neededGetNames.add(String(varName).trim());
+            }
+        }
+    }
+    const keepActiveIds = new Set(exportNodeIds);
+    const setQueue = graph._nodes.filter(n => {
+        if (!n || typeof n.type !== "string" || !(n.type === "SetNode" || n.type.endsWith("SetNode"))) {
+            return false;
+        }
+        if (neededGetNames.size === 0) return false;
+        const varName = n.widgets?.[0]?.value ?? n.widgets_values?.[0];
+        return varName != null && neededGetNames.has(String(varName).trim());
+    });
+    while (setQueue.length > 0) {
+        const cur = setQueue.shift();
+        if (!cur || keepActiveIds.has(cur.id)) continue;
+        keepActiveIds.add(cur.id);
+        for (const inp of (cur.inputs || [])) {
+            if (inp.link == null) continue;
+            const link = linksMap[inp.link];
+            if (!link) continue;
+            const origin = nodeById.get(link.origin_id);
+            if (origin && !keepActiveIds.has(origin.id)) {
+                setQueue.push(origin);
+            }
+        }
+    }
+
+    // 5. Snapshot modes, isolate export subgraph, queue prompt, and restore immediately
+    const savedModes = new Map();
+    for (const n of graph._nodes) {
+        savedModes.set(n.id, n.mode);
+        if (exportNodeIds.has(n.id)) {
+            n.mode = 0; // Active
+        } else if (!keepActiveIds.has(n.id)) {
+            n.mode = 2; // NEVER (Muted)
+        }
+    }
+
+    try {
+        await app.queuePrompt(0, 1);
+        return { ok: true, exportNodeCount: exportNodeIds.size };
+    } finally {
+        for (const n of graph._nodes) {
+            if (savedModes.has(n.id)) {
+                n.mode = savedModes.get(n.id);
+            }
+        }
+        graph.setDirtyCanvas?.(true, true);
+    }
+}
+
+// Inject CSS stylesheet into page header
+const styleId = "minimax-clip-bin-styles";
+if (!document.getElementById(styleId)) {
+    const link = document.createElement("link");
+    link.id = styleId;
+    link.rel = "stylesheet";
+    link.type = "text/css";
+    link.href = new URL("./clip_bin_picker.css", import.meta.url).href;
+    document.head.appendChild(link);
+}
+
+app.registerExtension({
+    name: "MiniMaxH3.ClipBinPicker",
+
+    async beforeRegisterNodeDef(nodeType, nodeData, appInstance) {
+        if (nodeData.name === "MiniMaxClipBinSaver" || nodeData.name === "PrefixStreamClipBinSaver") {
+            const onNodeCreated = nodeType.prototype.onNodeCreated;
+            nodeType.prototype.onNodeCreated = function () {
+                const r = onNodeCreated ? onNodeCreated.apply(this, arguments) : undefined;
+                setupCompactProjectBarWidget(this, "project_name");
+                return r;
+            };
+            const onConfigure = nodeType.prototype.onConfigure;
+            nodeType.prototype.onConfigure = function () {
+                const r = onConfigure ? onConfigure.apply(this, arguments) : undefined;
+                this._minimaxSyncProjectBar?.();
+                return r;
+            };
+            return;
+        }
+
+        if (
+            nodeData.name !== "MiniMaxClipBinPicker" &&
+            nodeData.name !== "PrefixStreamClipBinPicker" &&
+            nodeData.name !== "MiniMaxClipBinTreePicker"
+        ) {
+            return;
+        }
+
+        const onNodeCreated = nodeType.prototype.onNodeCreated;
+        nodeType.prototype.onNodeCreated = function () {
+            const r = onNodeCreated ? onNodeCreated.apply(this, arguments) : undefined;
+            this.imgs = null;
+            setupClipBinPickerWidget(this);
+            return r;
+        };
+
+        const onConfigure = nodeType.prototype.onConfigure;
+        nodeType.prototype.onConfigure = function () {
+            const r = onConfigure ? onConfigure.apply(this, arguments) : undefined;
+            this.imgs = null;
+            this._minimaxHideNativeWidgets?.();
+            this._minimaxReloadClips?.();
+            return r;
+        };
+
+        const onExecuted = nodeType.prototype.onExecuted;
+        nodeType.prototype.onExecuted = function (message) {
+            const r = onExecuted ? onExecuted.apply(this, arguments) : undefined;
+            // Prevent ComfyUI from displaying default preview image in this picker node
+            this.imgs = null;
+            return r;
+        };
+
+        nodeType.prototype.setSizeForImage = function () {
+            // Prevent auto-resizing picker node for image previews
+        };
+    }
+});
+
+const MODE_OPTIONS = [
+    { key: "auto", labelKey: "modeAutoLabel", value: "Auto (首段全新 / 后续自动接力)", titleKey: "modeAutoTitle" },
+    { key: "cut", labelKey: "modeCutLabel", value: "Auto (首段全新 / 后续自动接力)", titleKey: "modeCutTitle" },
+    { key: "initial", labelKey: "modeInitialLabel", value: "Auto (首段全新 / 后续自动接力)", titleKey: "modeInitialTitle" },
+    { key: "strict", labelKey: "modeStrictLabel", value: "Strict Chaining (必须接力指定或最新镜头)", titleKey: "modeStrictTitle" },
+];
+
+const RATING_OPTIONS = [
+    { key: "all", titleKey: "ratingAllTitleValue", value: "All (1-5 ⭐)", min: 1 },
+    { key: "3", titleKey: "rating3TitleValue", value: "⭐⭐⭐+ (3+ ⭐)", min: 3 },
+    { key: "4", titleKey: "rating4TitleValue", value: "⭐⭐⭐⭐+ (4+ ⭐)", min: 4 },
+    { key: "5", titleKey: "rating5TitleValue", value: "⭐⭐⭐⭐⭐ (5 ⭐)", min: 5 },
+];
+
+function hideNativeWidget(widget) {
+    if (!widget) return;
+    if (!widget._minimaxHidden) {
+        widget._minimaxHidden = true;
+        widget.origType = widget.type;
+        widget.origComputeSize = widget.computeSize;
+        widget.origDraw = widget.draw;
+    }
+    widget.type = "hidden";
+    widget.hidden = true;
+    widget.options = { ...(widget.options || {}), hidden: true };
+    widget.computeSize = () => [0, -4];
+    widget.computeLayoutSize = () => ({ minHeight: 0, maxHeight: 0, minWidth: 0 });
+    widget.draw = () => {};
+    if (widget.inputEl?.style) widget.inputEl.style.display = "none";
+    if (widget.element?.style) widget.element.style.display = "none";
+}
+
+function createVisualProjectBar({ getCurrent, onSelect }) {
+    const bar = document.createElement("div");
+    bar.className = "minimax-project-bar";
+
+    const pillsWrap = document.createElement("div");
+    pillsWrap.className = "minimax-project-pills";
+    bar.appendChild(pillsWrap);
+
+    let creating = false;
+    let summaries = [];
+
+    function render(projectSummaries) {
+        if (Array.isArray(projectSummaries)) {
+            summaries = projectSummaries;
+        }
+        const current = String(getCurrent() || "Default_Project").trim() || "Default_Project";
+        const map = new Map();
+        summaries.forEach(item => {
+            if (typeof item === "string") map.set(item, null);
+            else if (item && item.name) map.set(item.name, item.count);
+        });
+        if (!map.has(current)) map.set(current, null);
+
+        pillsWrap.innerHTML = "";
+        map.forEach((count, pName) => {
+            const pill = document.createElement("button");
+            pill.className = "minimax-project-pill" + (pName === current ? " active" : "");
+            pill.title = t("switchProjectTitle", { name: pName });
+            const label = document.createElement("span");
+            label.className = "minimax-project-pill-name";
+            label.textContent = pName;
+            pill.appendChild(label);
+            if (typeof count === "number") {
+                const badge = document.createElement("span");
+                badge.className = "minimax-project-pill-count";
+                badge.textContent = String(count);
+                pill.appendChild(badge);
+            }
+            pill.onclick = (e) => {
+                e?.stopPropagation?.();
+                creating = false;
+                onSelect(pName);
+            };
+            pillsWrap.appendChild(pill);
+        });
+
+        if (creating) {
+            const wrap = document.createElement("span");
+            wrap.className = "minimax-project-inline-new";
+            const input = document.createElement("input");
+            input.type = "text";
+            input.className = "minimax-project-input";
+            input.placeholder = t("newProjectPlaceholder");
+            const okBtn = document.createElement("button");
+            okBtn.className = "minimax-project-create-btn";
+            okBtn.textContent = "✓";
+            okBtn.title = t("createAndSwitch");
+            const submit = () => {
+                const val = String(input.value || "").trim();
+                creating = false;
+                if (val) onSelect(val);
+                else render();
+            };
+            okBtn.onclick = (e) => { e?.stopPropagation?.(); submit(); };
+            input.addEventListener("keydown", (e) => {
+                e?.stopPropagation?.();
+                if (e.key === "Enter") submit();
+                else if (e.key === "Escape") { creating = false; render(); }
+            });
+            wrap.appendChild(input);
+            wrap.appendChild(okBtn);
+            pillsWrap.appendChild(wrap);
+            setTimeout(() => input.focus?.(), 0);
+        } else {
+            const addBtn = document.createElement("button");
+            addBtn.className = "minimax-project-add-pill";
+            addBtn.textContent = t("newProjectBtn");
+            addBtn.title = t("newProjectTitle");
+            addBtn.onclick = (e) => {
+                e?.stopPropagation?.();
+                creating = true;
+                render();
+            };
+            pillsWrap.appendChild(addBtn);
+        }
+    }
+
+    return { element: bar, render };
+}
+
+function setupCompactProjectBarWidget(node, widgetName) {
+    const projectWidget = node.widgets?.find(w => w.name === widgetName);
+    if (!projectWidget) return;
+    hideNativeWidget(projectWidget);
+
+    const wrap = document.createElement("div");
+    wrap.className = "minimax-compact-project-wrap";
+    const title = document.createElement("span");
+    title.className = "minimax-compact-project-label";
+    title.textContent = t("projectBarTitle");
+    wrap.appendChild(title);
+
+    const projectBar = createVisualProjectBar({
+        getCurrent: () => projectWidget.value || "Default_Project",
+        onSelect: (name) => {
+            projectWidget.value = name;
+            projectWidget.callback?.(name);
+            refreshProjects();
+        },
+    });
+    wrap.appendChild(projectBar.element);
+
+    function isContextLinked() {
+        return Boolean(node.inputs?.some(i => i && i.name === "clip_context" && i.link != null));
+    }
+
+    function syncLinkedVisibility() {
+        const linked = isContextLinked();
+        wrap.style.display = linked ? "none" : "flex";
+    }
+
+    let disposed = false;
+    async function refreshProjects() {
+        if (disposed) return;
+        hideNativeWidget(projectWidget);
+        title.textContent = t("projectBarTitle");
+        syncLinkedVisibility();
+        if (isContextLinked()) return;
+        const cur = projectWidget.value || "Default_Project";
+        projectBar.render();
+        try {
+            const res = await api.fetchApi(`/minimax/clip_bin/list?project=${encodeURIComponent(cur)}`);
+            if (disposed || !res.ok) return;
+            const data = await res.json();
+            if (disposed) return;
+            const list = data.project_summaries || data.available_projects || [cur];
+            projectBar.render(list);
+        } catch (err) {
+            console.warn("[Clip Bin] Failed to fetch project list:", err);
+        }
+    }
+
+    const origOnConn = node.onConnectionsChange;
+    node.onConnectionsChange = function () {
+        const r = origOnConn ? origOnConn.apply(this, arguments) : undefined;
+        refreshProjects();
+        return r;
+    };
+
+    node._minimaxSyncProjectBar = refreshProjects;
+    node.addDOMWidget("minimax_project_bar", "project_bar", wrap, {
+        serialize: false,
+        hideOnZoom: false,
+        getMinHeight: () => (isContextLinked() ? 0 : 48),
+    });
+    setTimeout(refreshProjects, 150);
+
+    const onStatus = (e) => {
+        if (e.detail?.exec_info?.queue_remaining === 0) setTimeout(refreshProjects, 600);
+    };
+    api.addEventListener("status", onStatus);
+    const prevRemoved = node.onRemoved;
+    node.onRemoved = function () {
+        disposed = true;
+        api.removeEventListener("status", onStatus);
+        return prevRemoved?.apply(this, arguments);
+    };
+}
+
+export function setupClipBinPickerWidget(node) {
+    let closeCurrentModal = null;
+    // Find relevant widgets
+    const projectWidget = node.widgets?.find(w => w.name === "project_name");
+    const modeWidget = node.widgets?.find(w => w.name === "mode");
+    const selectionWidget = node.widgets?.find(w => w.name === "clip_selection");
+    const ratingFilterWidget = node.widgets?.find(w => w.name === "filter_rating");
+    const customPathWidget = node.widgets?.find(w => w.name === "custom_clip_path");
+    const exportStartWidget = node.widgets?.find(w => w.name === "export_start_clip_id");
+    const branchCutWidget = node.widgets?.find(w => w.name === "branch_cut_frames");
+    const sceneCutAfterWidget = node.widgets?.find(w => w.name === "scene_cut_after_id");
+    const viewModeWidget = node.widgets?.find(w => w.name === "view_mode");
+
+    function hideAllNativeWidgets() {
+        [projectWidget, modeWidget, ratingFilterWidget, selectionWidget, customPathWidget, exportStartWidget, branchCutWidget, sceneCutAfterWidget, viewModeWidget]
+            .forEach(hideNativeWidget);
+    }
+
+    function setSceneCutAfter(clipId) {
+        const val = String(clipId || "").trim();
+        if (sceneCutAfterWidget) {
+            sceneCutAfterWidget.value = val;
+            sceneCutAfterWidget.callback?.(val);
+        }
+        return val;
+    }
+
+    function setBranchCutFrames(framesVal) {
+        const cleanVal = Math.max(0, Math.round(Number(framesVal || 0)));
+        if (branchCutWidget) {
+            branchCutWidget.value = cleanVal;
+            branchCutWidget.callback?.(cleanVal);
+        }
+        return cleanVal;
+    }
+
+    function selectSourceClip(nextSelection, cutBodyFrames = 0, sceneCutParentId = "") {
+        setSceneCutAfter(sceneCutParentId);
+        if (selectionWidget) {
+            selectionWidget.value = nextSelection;
+            selectionWidget.callback?.(nextSelection);
+        }
+        setBranchCutFrames(cutBodyFrames);
+    }
+    hideAllNativeWidgets();
+    node._minimaxHideNativeWidgets = hideAllNativeWidgets;
+
+    const isTreePickerNode = node.type === "MiniMaxClipBinTreePicker" || node.comfyClass === "MiniMaxClipBinTreePicker";
+    let currentView = node.properties?.clip_bin_view || (isTreePickerNode ? "tree" : (viewModeWidget?.value?.toLowerCase?.().includes("tree") ? "tree" : "deck"));
+    let searchQuery = "";
+    let filterDrawerOpen = false;
+    let projectPopoverOpen = false;
+    let advancedOpen = Boolean((customPathWidget?.value || "").trim());
+    let focusPathOnly = false;
+    let rootSortDesc = node.properties?.clip_bin_root_sort_desc !== false;
+    let treeZoom = 1.0;
+    const collapsedNodes = new Set();
+    let cachedProjectCounts = new Map();
+    let lastLoadedClips = [];
+    const seenClipIds = new Set();
+
+    // Container DOM — Desktop Studio Shell (Left Control Rail + Full-Height Canvas)
+    const container = document.createElement("div");
+    container.className = "minimax-clip-bin-container minimax-studio-shell";
+
+    // === Left Studio Control Rail ===
+    const studioRail = document.createElement("div");
+    studioRail.className = "minimax-studio-rail";
+
+    // 1. Workspace Project Switcher Card
+    const projDropdownWrap = document.createElement("div");
+    projDropdownWrap.className = "minimax-proj-dropdown-wrap";
+
+    const projTriggerBtn = document.createElement("button");
+    projTriggerBtn.className = "minimax-proj-trigger";
+    projTriggerBtn.title = t("projTriggerTitle");
+    const projMetaCol = document.createElement("div");
+    projMetaCol.className = "minimax-proj-trigger-meta";
+    const projNameSpan = document.createElement("span");
+    projNameSpan.className = "minimax-proj-trigger-name";
+    projNameSpan.textContent = projectWidget?.value || "Default_Project";
+    const projCountSpan = document.createElement("span");
+    projCountSpan.className = "minimax-proj-trigger-count";
+    projCountSpan.textContent = t("projCount", { count: 0 });
+    projMetaCol.appendChild(projNameSpan);
+    projMetaCol.appendChild(projCountSpan);
+    const projCaretSpan = document.createElement("span");
+    projCaretSpan.className = "minimax-proj-trigger-caret";
+    projCaretSpan.textContent = "▾";
+    projTriggerBtn.appendChild(projMetaCol);
+    projTriggerBtn.appendChild(projCaretSpan);
+
+    const projPopover = document.createElement("div");
+    projPopover.className = "minimax-proj-popover";
+    projPopover.style.display = "none";
+
+    const projectBar = createVisualProjectBar({
+        getCurrent: () => projectWidget?.value || "Default_Project",
+        onSelect: (name) => {
+            const clean = String(name || "").trim() || "Default_Project";
+            if (projectWidget) {
+                projectWidget.value = clean;
+                projectWidget.callback?.(clean);
+            }
+            setBranchCutFrames(0);
+            projectPopoverOpen = false;
+            projPopover.style.display = "none";
+            projTriggerBtn.className = "minimax-proj-trigger";
+            updateProjectTriggerLabel();
+            loadClips();
+        },
+    });
+    projectBar.render([projectWidget?.value || "Default_Project"]);
+    projPopover.appendChild(projectBar.element);
+
+    function updateProjectTriggerLabel(summaries) {
+        if (Array.isArray(summaries)) {
+            cachedProjectCounts = new Map();
+            summaries.forEach(item => {
+                if (item && typeof item === "object" && item.name) {
+                    cachedProjectCounts.set(String(item.name), Number(item.count || 0));
+                }
+            });
+        }
+        const cur = projectWidget?.value || "Default_Project";
+        projNameSpan.textContent = cur;
+        const cnt = cachedProjectCounts.get(cur);
+        projCountSpan.textContent = cnt != null ? t("projCount", { count: cnt }) : t("projLibrary");
+    }
+
+    projTriggerBtn.onclick = (e) => {
+        e?.stopPropagation?.();
+        projectPopoverOpen = !projectPopoverOpen;
+        projPopover.style.display = projectPopoverOpen ? "flex" : "none";
+        projTriggerBtn.className = "minimax-proj-trigger" + (projectPopoverOpen ? " open" : "");
+    };
+    projPopover.onclick = (e) => e?.stopPropagation?.();
+    projDropdownWrap.appendChild(projTriggerBtn);
+    projDropdownWrap.appendChild(projPopover);
+    studioRail.appendChild(projDropdownWrap);
+
+    // 2. Vertical Tactile Continuation Mode Cards
+    const modeSection = document.createElement("div");
+    modeSection.className = "minimax-rail-section";
+    const modeLabel = document.createElement("div");
+    modeLabel.className = "minimax-rail-label";
+    modeLabel.textContent = t("sectionMode");
+    modeSection.appendChild(modeLabel);
+
+    const modeGroup = document.createElement("div");
+    modeGroup.className = "minimax-rail-mode-list";
+    const modeButtons = [];
+    const RAIL_MODE_META = {
+        auto: { icon: "⚡", labelKey: "modeAutoLabel", titleKey: "modeAutoTitle" },
+        cut: { icon: "✂️", labelKey: "modeCutLabel", titleKey: "modeCutTitle" },
+        initial: { icon: "✦", labelKey: "modeInitialLabel", titleKey: "modeInitialTitle" },
+        strict: { icon: "⛓", labelKey: "modeStrictLabel", titleKey: "modeStrictTitle" },
+    };
+    MODE_OPTIONS.forEach(opt => {
+        const meta = RAIL_MODE_META[opt.key] || { icon: "•", labelKey: opt.labelKey, titleKey: opt.titleKey };
+        const btn = document.createElement("button");
+        btn.className = "minimax-seg-btn minimax-rail-mode-btn";
+        if (btn.dataset) btn.dataset.modeKey = opt.key;
+        btn.innerText = `${meta.icon}  ${t(meta.labelKey || opt.labelKey)}`;
+        btn.title = t(meta.titleKey || opt.titleKey);
+        btn.onclick = (e) => {
+            e?.stopPropagation?.();
+            if (modeWidget) {
+                modeWidget.value = opt.value;
+                modeWidget.callback?.(opt.value);
+            }
+            if (opt.key === "cut") {
+                const curSel = String(selectionWidget?.value || "latest").trim();
+                const isLatestLike = ["latest", "auto", "", "0", "default", "initial"].includes(curSel.toLowerCase());
+                const fallbackId = lastLoadedClips[0]?.clip_id || "";
+                const activeClipId = !isLatestLike && lastLoadedClips.some(c => c.clip_id === curSel)
+                    ? curSel
+                    : fallbackId;
+                if (!activeClipId) {
+                    selectSourceClip("initial", 0, "");
+                    updateSelectionDisplay("initial");
+                    showCanvasToast(t("sceneCutNoTargetToast"));
+                } else {
+                    selectSourceClip("initial", 0, activeClipId);
+                    updateSelectionDisplay("initial");
+                }
+            } else if (opt.key === "initial") {
+                selectSourceClip("initial", 0, "");
+                updateSelectionDisplay("initial");
+            } else if (opt.key === "auto") {
+                selectSourceClip("latest", 0, "");
+                updateSelectionDisplay("latest");
+            } else {
+                setSceneCutAfter("");
+                setBranchCutFrames(0);
+            }
+            pendingFocusGhost = true;
+            syncToolbarState();
+            refreshGhostPreview();
+            if (currentView === "tree" && treeScene?.ghostNode) {
+                focusCanvasOnGhost(true);
+            } else if (currentView === "deck" && deckGhostCardEl) {
+                deckGhostCardEl.scrollIntoView?.({ behavior: "smooth", block: "nearest", inline: "center" });
+            }
+            loadClips();
+        };
+        modeButtons.push({ btn, opt, meta });
+        modeGroup.appendChild(btn);
+    });
+    modeSection.appendChild(modeGroup);
+    studioRail.appendChild(modeSection);
+
+    // 3. View & Filter Controls
+    const filterSection = document.createElement("div");
+    filterSection.className = "minimax-rail-section";
+    const filterLabel = document.createElement("div");
+    filterLabel.className = "minimax-rail-label";
+    filterLabel.textContent = t("sectionViewFilter");
+    filterSection.appendChild(filterLabel);
+
+    const viewToggle = document.createElement("div");
+    viewToggle.className = "minimax-rail-view-grid";
+    const treeBtn = document.createElement("button");
+    treeBtn.className = "minimax-view-btn" + (currentView === "tree" ? " active" : "");
+    treeBtn.innerText = t("viewTree");
+    treeBtn.title = t("viewTreeTitle");
+    const deckBtn = document.createElement("button");
+    deckBtn.className = "minimax-view-btn" + (currentView === "deck" ? " active" : "");
+    deckBtn.innerText = t("viewDeck");
+    deckBtn.title = t("viewDeckTitle");
+    viewToggle.appendChild(treeBtn);
+    viewToggle.appendChild(deckBtn);
+    filterSection.appendChild(viewToggle);
+
+    const searchInput = document.createElement("input");
+    searchInput.type = "text";
+    searchInput.className = "minimax-search-input minimax-rail-search";
+    searchInput.placeholder = t("searchPlaceholder");
+    searchInput.addEventListener("input", () => {
+        searchQuery = String(searchInput.value || "").trim().toLowerCase();
+        syncToolbarState();
+        loadClips();
+    });
+    searchInput.addEventListener("keydown", (e) => e?.stopPropagation?.());
+    filterSection.appendChild(searchInput);
+
+    const ratingGroup = document.createElement("div");
+    ratingGroup.className = "minimax-rail-rating-grid";
+    const ratingButtons = [];
+    const getRatingShortLabel = (key) => (key === "all" ? t("ratingAll") : `${key}★`);
+    RATING_OPTIONS.forEach(opt => {
+        const btn = document.createElement("button");
+        btn.className = "minimax-filter-chip";
+        if (btn.dataset) btn.dataset.ratingKey = opt.key;
+        btn.innerText = getRatingShortLabel(opt.key);
+        btn.title = t("ratingOnlyTitle", { value: t(opt.titleKey) });
+        btn.onclick = (e) => {
+            e?.stopPropagation?.();
+            if (ratingFilterWidget) {
+                ratingFilterWidget.value = opt.value;
+                ratingFilterWidget.callback?.(opt.value);
+            }
+            syncToolbarState();
+            loadClips();
+        };
+        ratingButtons.push({ btn, opt });
+        ratingGroup.appendChild(btn);
+    });
+    filterSection.appendChild(ratingGroup);
+
+    const focusPathBtn = document.createElement("button");
+    focusPathBtn.className = "minimax-rail-toggle-btn";
+    focusPathBtn.innerText = t("focusMainline");
+    focusPathBtn.title = t("focusMainlineTitle");
+    focusPathBtn.style.display = currentView === "tree" ? "flex" : "none";
+    focusPathBtn.onclick = (e) => {
+        e?.stopPropagation?.();
+        focusPathOnly = !focusPathOnly;
+        focusPathBtn.className = "minimax-rail-toggle-btn" + (focusPathOnly ? " active" : "");
+        loadClips();
+    };
+    filterSection.appendChild(focusPathBtn);
+    studioRail.appendChild(filterSection);
+
+    // Flexible spacer pushes Branch Cut, Export Card & Utilities cleanly to bottom
+    const railSpacer = document.createElement("div");
+    railSpacer.className = "minimax-rail-spacer";
+    studioRail.appendChild(railSpacer);
+
+    // 3.5 "Continue Next Clip From" Scrub Card (hidden when Initial or too short)
+    let activeScrubClip = null;
+    let activeCutPoints = [];
+    const deckCardRefs = new Map();
+    const branchCutCard = document.createElement("div");
+    branchCutCard.className = "minimax-branch-cut-card";
+    branchCutCard.style.display = "none";
+
+    const branchCutHead = document.createElement("div");
+    branchCutHead.className = "minimax-branch-cut-head";
+    const branchCutLabel = document.createElement("span");
+    branchCutLabel.className = "minimax-branch-cut-label";
+    branchCutLabel.textContent = t("branchCutLabel");
+    const branchCutResetBtn = document.createElement("button");
+    branchCutResetBtn.type = "button";
+    branchCutResetBtn.className = "minimax-branch-cut-reset";
+    branchCutResetBtn.innerText = t("branchCutResetBtn");
+    branchCutResetBtn.style.display = "none";
+    branchCutHead.appendChild(branchCutLabel);
+    branchCutHead.appendChild(branchCutResetBtn);
+
+    const branchCutSlider = document.createElement("input");
+    branchCutSlider.type = "range";
+    branchCutSlider.className = "minimax-branch-slider";
+    branchCutSlider.min = "0";
+    branchCutSlider.max = "0";
+    branchCutSlider.step = "1";
+    branchCutSlider.value = "0";
+    branchCutSlider.addEventListener("keydown", (e) => e?.stopPropagation?.());
+
+    const branchCutStatus = document.createElement("div");
+    branchCutStatus.className = "minimax-branch-cut-status";
+
+    branchCutCard.appendChild(branchCutHead);
+    branchCutCard.appendChild(branchCutSlider);
+    branchCutCard.appendChild(branchCutStatus);
+    studioRail.appendChild(branchCutCard);
+
+    // 4. Anchored Export Action Card (populated below with selectionInfo + clearStartBtn + exportOnlyBtn)
+    const exportCard = document.createElement("div");
+    exportCard.className = "minimax-studio-export-card";
+    studioRail.appendChild(exportCard);
+
+    // 5. Collapsible Custom Path Input + Utility Row (Refresh / Rescan / Path)
+    const advDrawer = document.createElement("div");
+    advDrawer.className = "minimax-rail-adv-box";
+    advDrawer.style.display = advancedOpen ? "flex" : "none";
+    const advInput = document.createElement("input");
+    advInput.type = "text";
+    advInput.className = "minimax-adv-input";
+    advInput.placeholder = t("advPathPlaceholder");
+    advInput.value = customPathWidget?.value || "";
+    advInput.addEventListener("change", () => {
+        if (customPathWidget) {
+            customPathWidget.value = advInput.value;
+            customPathWidget.callback?.(advInput.value);
+        }
+    });
+    advInput.addEventListener("keydown", (e) => e?.stopPropagation?.());
+    advDrawer.appendChild(advInput);
+    studioRail.appendChild(advDrawer);
+
+    const utilRow = document.createElement("div");
+    utilRow.className = "minimax-studio-util-row";
+
+    const refreshBtn = document.createElement("button");
+    refreshBtn.className = "minimax-util-btn";
+    refreshBtn.innerText = t("btnRefresh");
+    refreshBtn.title = t("btnRefreshTitle");
+
+    const rescanBtn = document.createElement("button");
+    rescanBtn.className = "minimax-util-btn";
+    rescanBtn.innerText = t("btnRescan");
+    rescanBtn.title = t("btnRescanTitle");
+    rescanBtn.onclick = async (e) => {
+        e?.stopPropagation?.();
+        rescanBtn.disabled = true;
+        rescanBtn.innerText = t("btnRescanBusy");
+        try {
+            await api.fetchApi("/minimax/clip_bin/rescan", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ project: projectWidget?.value || "Default_Project" })
+            });
+            await loadClips();
+        } catch (err) {
+            console.error("[Clip Bin] Failed to rescan:", err);
+        } finally {
+            rescanBtn.disabled = false;
+            rescanBtn.innerText = t("btnRescan");
+        }
+    };
+
+    const advBtn = document.createElement("button");
+    advBtn.className = "minimax-util-btn" + (advancedOpen ? " active" : "");
+    advBtn.innerText = t("btnPath");
+    advBtn.title = t("btnPathTitle");
+    advBtn.onclick = (e) => {
+        e?.stopPropagation?.();
+        advancedOpen = !advancedOpen;
+        advDrawer.style.display = advancedOpen ? "flex" : "none";
+        advBtn.className = "minimax-util-btn" + (advancedOpen ? " active" : "");
+    };
+
+    utilRow.appendChild(refreshBtn);
+    utilRow.appendChild(rescanBtn);
+    utilRow.appendChild(advBtn);
+    studioRail.appendChild(utilRow);
+
+    // Stop ComfyUI LiteGraph pointer/wheel events from stealing focus inside left studio rail
+    ["pointerdown", "mousedown", "wheel"].forEach(evtName => {
+        studioRail.addEventListener(evtName, (e) => e?.stopPropagation?.());
+    });
+
+    container.appendChild(studioRail);
+
+    let hudControlsReady = false;
+    let footerControlsReady = false;
+
+    function applyLocaleTexts() {
+        projTriggerBtn.title = t("projTriggerTitle");
+        modeLabel.textContent = t("sectionMode");
+        modeButtons.forEach(({ btn, opt, meta }) => {
+            btn.innerText = `${meta.icon}  ${t(meta.labelKey || opt.labelKey)}`;
+            btn.title = t(meta.titleKey || opt.titleKey);
+        });
+        filterLabel.textContent = t("sectionViewFilter");
+        treeBtn.innerText = t("viewTree");
+        treeBtn.title = t("viewTreeTitle");
+        deckBtn.innerText = t("viewDeck");
+        deckBtn.title = t("viewDeckTitle");
+        searchInput.placeholder = t("searchPlaceholder");
+        ratingButtons.forEach(({ btn, opt }) => {
+            btn.innerText = getRatingShortLabel(opt.key);
+            btn.title = t("ratingOnlyTitle", { value: t(opt.titleKey) });
+        });
+        focusPathBtn.innerText = t("focusMainline");
+        focusPathBtn.title = t("focusMainlineTitle");
+        branchCutLabel.textContent = t("branchCutLabel");
+        branchCutResetBtn.innerText = t("branchCutResetBtn");
+        advInput.placeholder = t("advPathPlaceholder");
+        refreshBtn.innerText = t("btnRefresh");
+        refreshBtn.title = t("btnRefreshTitle");
+        if (!rescanBtn.disabled) rescanBtn.innerText = t("btnRescan");
+        rescanBtn.title = t("btnRescanTitle");
+        advBtn.innerText = t("btnPath");
+        advBtn.title = t("btnPathTitle");
+        if (hudControlsReady) {
+            focusActiveHudBtn.innerText = t("hudFocus");
+            focusActiveHudBtn.title = t("hudFocusTitle");
+            fitAllHudBtn.innerText = t("hudFit");
+            fitAllHudBtn.title = t("hudFitTitle");
+            rootSortHudBtn.innerText = t(rootSortDesc ? "sortRootsNewest" : "sortRootsOldest");
+            rootSortHudBtn.title = t("sortNewestRootsTitle");
+            zoomOutBtn.title = t("hudZoomOutTitle");
+            zoomResetBtn.title = t("hudZoomResetTitle");
+            zoomInBtn.title = t("hudZoomInTitle");
+        }
+        if (footerControlsReady) {
+            clearStartBtn.innerText = t("clearStartBtn");
+            clearStartBtn.title = t("clearStartTitle");
+            clearAllBtn.innerText = t("clearAllBtn");
+            clearAllBtn.title = t("clearAllTitle");
+        }
+    }
+
+    function syncToolbarState() {
+        applyLocaleTexts();
+        const mVal = String(modeWidget?.value || "Auto");
+        const sVal = String(selectionWidget?.value || "latest").trim().toLowerCase();
+        const cutAfterVal = String(sceneCutAfterWidget?.value || "").trim();
+        const activeModeKey = mVal.startsWith("Strict")
+            ? "strict"
+            : ((mVal.startsWith("Force Initial") || sVal === "initial") ? (cutAfterVal ? "cut" : "initial") : "auto");
+        modeButtons.forEach(({ btn, opt }) => {
+            btn.className = "minimax-seg-btn minimax-rail-mode-btn" + (opt.key === activeModeKey ? " active" : "");
+        });
+
+        const rVal = String(ratingFilterWidget?.value || "All");
+        const activeRatingKey = rVal.includes("⭐⭐⭐⭐⭐") ? "5"
+            : (rVal.includes("⭐⭐⭐⭐") ? "4"
+            : (rVal.includes("⭐⭐⭐") ? "3" : "all"));
+        ratingButtons.forEach(({ btn, opt }) => {
+            btn.className = "minimax-filter-chip" + (opt.key === activeRatingKey ? " active" : "");
+        });
+
+        updateProjectTriggerLabel();
+        projectBar.render();
+    }
+    syncToolbarState();
+
+    // === Right Full-Height Storyboard Canvas Stage ===
+    const canvasStage = document.createElement("div");
+    canvasStage.className = "minimax-canvas-stage";
+
+    // Deck carousel
+    const deck = document.createElement("div");
+    deck.className = "minimax-clip-bin-deck";
+    deck.style.display = currentView === "deck" ? "flex" : "none";
+    canvasStage.appendChild(deck);
+
+    // === HiDPI 2D Canvas Storyboard Tree Engine ===
+    const treeContainer = document.createElement("div");
+    treeContainer.className = "minimax-clip-bin-tree-container";
+    treeContainer.style.display = currentView === "tree" ? "block" : "none";
+
+    const treeCanvas = document.createElement("canvas");
+    treeCanvas.className = "minimax-tree-canvas";
+    treeCanvas.tabIndex = 0;
+    treeContainer.appendChild(treeCanvas);
+
+    // Subtle top-center micro-toast for instant action confirmation
+    const canvasToast = document.createElement("div");
+    canvasToast.className = "minimax-canvas-toast";
+    canvasStage.appendChild(canvasToast);
+    let canvasToastTimer = null;
+    function showCanvasToast(message) {
+        if (!message) return;
+        canvasToast.textContent = message;
+        canvasToast.className = "minimax-canvas-toast visible";
+        if (canvasToastTimer) clearTimeout(canvasToastTimer);
+        canvasToastTimer = setTimeout(() => {
+            canvasToast.className = "minimax-canvas-toast";
+        }, 1500);
+    }
+
+    const canvasHoverVideo = document.createElement("video");
+    canvasHoverVideo.className = "minimax-canvas-hover-video";
+    canvasHoverVideo.muted = true;
+    canvasHoverVideo.loop = true;
+    canvasHoverVideo.playsInline = true;
+    canvasHoverVideo.autoplay = true;
+    treeContainer.appendChild(canvasHoverVideo);
+
+    // Lightweight empty-state overlay (hidden when clips exist)
+    const treeEmptyOverlay = document.createElement("div");
+    treeEmptyOverlay.className = "minimax-tree-empty-overlay";
+    treeEmptyOverlay.style.display = "none";
+    treeContainer.appendChild(treeEmptyOverlay);
+
+    canvasStage.appendChild(treeContainer);
+
+    // Floating Frosted Glass Camera & Focus HUD (bottom-right overlay for Tree view)
+    const canvasHud = document.createElement("div");
+    canvasHud.className = "minimax-canvas-hud";
+    canvasHud.style.display = currentView === "tree" ? "inline-flex" : "none";
+
+    const focusActiveHudBtn = document.createElement("button");
+    focusActiveHudBtn.className = "minimax-hud-btn minimax-hud-accent";
+    focusActiveHudBtn.innerText = t("hudFocus");
+    focusActiveHudBtn.title = t("hudFocusTitle");
+
+    const fitAllHudBtn = document.createElement("button");
+    fitAllHudBtn.className = "minimax-hud-btn";
+    fitAllHudBtn.innerText = t("hudFit");
+    fitAllHudBtn.title = t("hudFitTitle");
+
+    const rootSortHudBtn = document.createElement("button");
+    rootSortHudBtn.className = "minimax-hud-btn" + (rootSortDesc ? " minimax-hud-toggle-on" : "");
+    if (rootSortHudBtn.dataset) rootSortHudBtn.dataset.sortToggle = "roots";
+    rootSortHudBtn.innerText = t(rootSortDesc ? "sortRootsNewest" : "sortRootsOldest");
+    rootSortHudBtn.title = t("sortNewestRootsTitle");
+
+    const hudSep = document.createElement("span");
+    hudSep.className = "minimax-hud-sep";
+
+    const zoomGroup = document.createElement("div");
+    zoomGroup.className = "minimax-hud-zoom";
+    const zoomOutBtn = document.createElement("button");
+    zoomOutBtn.className = "minimax-hud-btn";
+    zoomOutBtn.innerText = "−";
+    zoomOutBtn.title = t("hudZoomOutTitle");
+    const zoomResetBtn = document.createElement("button");
+    zoomResetBtn.className = "minimax-hud-btn";
+    zoomResetBtn.innerText = "100%";
+    zoomResetBtn.title = t("hudZoomResetTitle");
+    const zoomInBtn = document.createElement("button");
+    zoomInBtn.className = "minimax-hud-btn";
+    zoomInBtn.innerText = "+";
+    zoomInBtn.title = t("hudZoomInTitle");
+    hudControlsReady = true;
+
+    // Canvas Camera & Scene State
+    const TREE_CARD_W = 224;
+    const TREE_CARD_H = 162;
+    const TREE_POSTER_H = 118;
+    const TREE_COL_GAP = 54;
+    const TREE_ROW_GAP = 24;
+    const TREE_PAD_X = 28;
+    const TREE_PAD_Y = 28;
+
+    let camX = 0;
+    let camY = 0;
+    let lastCamProject = "";
+    let treeScene = { placed: [], edges: [], projectName: "", currentSelection: "", customStartId: "", hasValidCustomStart: false, pathIds: new Set(), exportRangeIds: new Set() };
+    let hoveredCardId = null;
+    let hoveredAction = null;
+    let isPanningCanvas = false;
+    let panStartClientX = 0;
+    let panStartClientY = 0;
+    let panOriginCamX = 0;
+    let panOriginCamY = 0;
+    let pointerMovedDist = 0;
+    let rafId = null;
+    let hoverVidTimer = null;
+    let hoverVidClipId = null;
+    let scrubVidClipId = null;
+    let pendingScrubSeekSec = null;
+    let pulseStartTime = 0;
+    let pulseTargetId = null;
+    let pendingFocusGhost = false;
+    let pendingFit = false;
+    const GHOST_PULSE_ID = "__minimax_ghost_next__";
+    const PULSE_DURATION_MS = 650;
+    let minimapRect = null;
+    let isDraggingMinimap = false;
+    const posterImgCache = new Map();
+
+    function triggerSelectionPulse(clipId) {
+        pulseTargetId = clipId || null;
+        pulseStartTime = typeof performance !== "undefined" ? performance.now() : Date.now();
+        requestCanvasDraw();
+    }
+
+    function getHoveredBranchIds() {
+        const set = new Set();
+        if (!hoveredCardId || !treeScene.placed.length) return set;
+        const entry = treeScene.placed.find(p => p.item.id === hoveredCardId);
+        let cur = entry?.item;
+        while (cur && !set.has(cur.id)) {
+            set.add(cur.id);
+            cur = cur.parent;
+        }
+        return set;
+    }
+
+    function stopCanvasHoverVideo() {
+        if (hoverVidTimer) {
+            clearTimeout(hoverVidTimer);
+            hoverVidTimer = null;
+        }
+        if (hoverVidClipId !== null) {
+            hoverVidClipId = null;
+            if (!scrubVidClipId) {
+                try {
+                    canvasHoverVideo.pause?.();
+                    canvasHoverVideo.src = "";
+                } catch (_) {}
+            }
+            requestCanvasDraw();
+        }
+    }
+
+    function seekCanvasScrubFrame(clip, targetSec) {
+        if (!clip?.has_video || !clip?.video_url) {
+            scrubVidClipId = null;
+            pendingScrubSeekSec = null;
+            requestCanvasDraw();
+            return;
+        }
+        if (hoverVidTimer) {
+            clearTimeout(hoverVidTimer);
+            hoverVidTimer = null;
+        }
+        hoverVidClipId = null;
+        scrubVidClipId = clip.clip_id;
+        const clampedSec = Math.max(0, Number(targetSec || 0));
+        pendingScrubSeekSec = clampedSec;
+        try {
+            if (!canvasHoverVideo.src || !String(canvasHoverVideo.src).endsWith(clip.video_url)) {
+                canvasHoverVideo.src = clip.video_url;
+            }
+            canvasHoverVideo.pause?.();
+            if ((canvasHoverVideo.readyState || 0) >= 1) {
+                const dur = Number(canvasHoverVideo.duration);
+                const safeT = Number.isFinite(dur) && dur > 0.08 ? Math.min(dur - 0.04, clampedSec) : clampedSec;
+                canvasHoverVideo.currentTime = Math.max(0, safeT);
+                pendingScrubSeekSec = null;
+            }
+        } catch (_) {}
+        requestCanvasDraw();
+    }
+
+    function clearCanvasScrubFrame() {
+        if (!scrubVidClipId) return;
+        scrubVidClipId = null;
+        pendingScrubSeekSec = null;
+        if (!hoverVidClipId) {
+            try {
+                canvasHoverVideo.pause?.();
+                canvasHoverVideo.src = "";
+            } catch (_) {}
+        }
+        requestCanvasDraw();
+    }
+
+    canvasHoverVideo.addEventListener("loadeddata", () => {
+        if (scrubVidClipId && pendingScrubSeekSec != null) {
+            try {
+                const dur = Number(canvasHoverVideo.duration);
+                const safeT = Number.isFinite(dur) && dur > 0.08 ? Math.min(dur - 0.04, pendingScrubSeekSec) : pendingScrubSeekSec;
+                canvasHoverVideo.pause?.();
+                canvasHoverVideo.currentTime = Math.max(0, safeT);
+            } catch (_) {}
+            pendingScrubSeekSec = null;
+        }
+        requestCanvasDraw();
+    });
+    canvasHoverVideo.addEventListener("seeked", () => requestCanvasDraw());
+
+    function scheduleCanvasHoverVideo(entry) {
+        const clip = entry?.item?.clip;
+        if (!clip?.has_video || !clip?.video_url) {
+            stopCanvasHoverVideo();
+            return;
+        }
+        if (hoverVidClipId === entry.item.id) return;
+        stopCanvasHoverVideo();
+        hoverVidTimer = setTimeout(() => {
+            if (disposed || isPanningCanvas || hoveredCardId !== entry.item.id) return;
+            scrubVidClipId = null;
+            pendingScrubSeekSec = null;
+            hoverVidClipId = entry.item.id;
+            canvasHoverVideo.src = clip.video_url;
+            canvasHoverVideo.play?.().catch?.(() => {});
+            requestCanvasDraw();
+        }, 160);
+    }
+
+    function getCanvasCssSize() {
+        const w = treeContainer.clientWidth || treeCanvas.clientWidth || 780;
+        const h = treeContainer.clientHeight || treeCanvas.clientHeight || 560;
+        return { w: Math.max(100, w), h: Math.max(100, h) };
+    }
+
+    function requestCanvasDraw() {
+        if (disposed || currentView !== "tree") return;
+        if (rafId != null) return;
+        const schedule = typeof requestAnimationFrame === "function" ? requestAnimationFrame : (fn => setTimeout(fn, 0));
+        rafId = schedule(() => {
+            rafId = null;
+            drawTreeCanvas();
+        });
+    }
+
+    function getCachedPoster(url) {
+        if (!url || typeof Image === "undefined") return null;
+        let rec = posterImgCache.get(url);
+        if (!rec) {
+            const img = new Image();
+            rec = { img, loaded: false, failed: false };
+            img.onload = () => { rec.loaded = true; requestCanvasDraw(); };
+            img.onerror = () => { rec.failed = true; };
+            img.src = url;
+            posterImgCache.set(url, rec);
+        }
+        return rec.loaded && !rec.failed ? rec.img : null;
+    }
+
+    function roundRectPath(ctx, x, y, w, h, r) {
+        const rad = Math.min(r, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + rad, y);
+        ctx.lineTo(x + w - rad, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+        ctx.lineTo(x + w, y + h - rad);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+        ctx.lineTo(x + rad, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+        ctx.lineTo(x, y + rad);
+        ctx.quadraticCurveTo(x, y, x + rad, y);
+        ctx.closePath();
+    }
+
+    function drawImageCover(ctx, img, x, y, w, h) {
+        const iw = img.naturalWidth || img.width || 1;
+        const ih = img.naturalHeight || img.height || 1;
+        const scale = Math.max(w / iw, h / ih);
+        const dw = iw * scale;
+        const dh = ih * scale;
+        ctx.drawImage(img, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+    }
+
+    function computeEntryButtons(entry) {
+        const clip = entry.item.clip;
+        const isInPath = treeScene.pathIds.has(clip.clip_id);
+        const isStartNode = treeScene.hasValidCustomStart && treeScene.customStartId === clip.clip_id;
+        const btns = [];
+        let cursorRight = entry.x + TREE_CARD_W - 8;
+        const btnH = 26;
+        const btnY = entry.y + TREE_POSTER_H - btnH - 8;
+
+        // Delete button (✕)
+        const delW = 28;
+        cursorRight -= delW;
+        btns.push({ type: "delete", label: "✕", x: cursorRight, y: btnY, w: delW, h: btnH, danger: true });
+        cursorRight -= 6;
+
+        // Details button (详情 / Info)
+        const detLabel = t("canvasBtnDetail");
+        const detW = detLabel.length > 3 ? 46 : 44;
+        cursorRight -= detW;
+        btns.push({ type: "detail", label: detLabel, x: cursorRight, y: btnY, w: detW, h: btnH });
+        cursorRight -= 6;
+
+        // Start pin button (起点 / Start) for clips on active lineage
+        if (isInPath) {
+            const pinLabel = isStartNode ? t("canvasBtnStartPinned") : t("canvasBtnStart");
+            const pinW = isStartNode ? (pinLabel.length > 5 ? 62 : 56) : (pinLabel.length > 3 ? 48 : 44);
+            cursorRight -= pinW;
+            btns.push({ type: "pin", label: pinLabel, x: cursorRight, y: btnY, w: pinW, h: btnH, activeStart: isStartNode });
+        }
+        return btns;
+    }
+
+    function computeCollapseRect(entry) {
+        if (focusPathOnly || !entry.item.children || entry.item.children.length === 0) return null;
+        const isCollapsed = collapsedNodes.has(entry.item.id);
+        const w = isCollapsed ? 34 : 26;
+        const h = 26;
+        return {
+            x: entry.x + TREE_CARD_W - w / 2 + 6,
+            y: entry.y + TREE_CARD_H / 2 - h / 2,
+            w,
+            h,
+            isCollapsed,
+            descCount: entry.descCount || entry.item.children.length,
+        };
+    }
+
+    function hitTestCanvas(worldX, worldY) {
+        // Reverse order so visually top-most items win
+        for (let i = treeScene.placed.length - 1; i >= 0; i--) {
+            const entry = treeScene.placed[i];
+            const clip = entry.item.clip;
+            const cRect = computeCollapseRect(entry);
+            if (cRect && worldX >= cRect.x && worldX <= cRect.x + cRect.w && worldY >= cRect.y && worldY <= cRect.y + cRect.h) {
+                return { kind: "collapse", entry };
+            }
+            if (worldX >= entry.x && worldX <= entry.x + TREE_CARD_W && worldY >= entry.y && worldY <= entry.y + TREE_CARD_H) {
+                // Check hover action buttons (always active if card is hovered or start-pinned)
+                const isStartNode = treeScene.hasValidCustomStart && treeScene.customStartId === clip.clip_id;
+                if (hoveredCardId === entry.item.id || isStartNode) {
+                    const btns = computeEntryButtons(entry);
+                    for (const b of btns) {
+                        if (worldX >= b.x && worldX <= b.x + b.w && worldY >= b.y && worldY <= b.y + b.h) {
+                            return { kind: b.type, entry, button: b };
+                        }
+                    }
+                }
+                // Check 5 individual stars in bottom metadata strip
+                const starY0 = entry.y + TREE_POSTER_H + 6;
+                const starY1 = entry.y + TREE_CARD_H - 6;
+                if (worldY >= starY0 && worldY <= starY1) {
+                    for (let s = 1; s <= 5; s++) {
+                        const sx0 = entry.x + 10 + (s - 1) * 19;
+                        const sx1 = sx0 + 18;
+                        if (worldX >= sx0 && worldX <= sx1) {
+                            return { kind: "star", entry, star: s };
+                        }
+                    }
+                }
+                return { kind: "card", entry };
+            }
+        }
+        return null;
+    }
+
+    function drawGhostCanvasNode(ctx, ghost, pulseActive = false, pulseT = 1) {
+        if (!ghost || !ghost.spec) return;
+        const { x, y, spec } = ghost;
+        const R = 13;
+
+        ctx.save();
+        // Soft tinted translucent base
+        roundRectPath(ctx, x, y, TREE_CARD_W, TREE_CARD_H, R);
+        ctx.fillStyle = spec.bg;
+        ctx.fill();
+
+        // Clipped interior
+        ctx.save();
+        roundRectPath(ctx, x, y, TREE_CARD_W, TREE_CARD_H, R);
+        ctx.clip();
+
+        // Top badge pill
+        ctx.font = "700 11.5px 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif";
+        const badgeW = Math.min(TREE_CARD_W - 20, ctx.measureText(spec.badge).width + 18);
+        roundRectPath(ctx, x + 10, y + 10, badgeW, 24, 6);
+        ctx.fillStyle = spec.pillBg;
+        ctx.fill();
+        ctx.fillStyle = spec.pillText;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(spec.badge, x + 19, y + 22.5);
+
+        // Center icon & title inside virtual poster region
+        ctx.fillStyle = spec.accent;
+        ctx.font = "700 26px system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(spec.icon, x + TREE_CARD_W / 2, y + TREE_POSTER_H * 0.46);
+
+        ctx.fillStyle = "#f8fafc";
+        ctx.font = "700 14px 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif";
+        ctx.fillText(spec.title, x + TREE_CARD_W / 2, y + TREE_POSTER_H * 0.67);
+
+        ctx.fillStyle = "#cbd5e1";
+        ctx.font = "500 11.5px 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif";
+        let sub = String(spec.subtitle || "");
+        while (sub.length > 4 && ctx.measureText(sub).width > TREE_CARD_W - 24) {
+            sub = sub.slice(0, -1);
+        }
+        if (sub !== String(spec.subtitle || "")) sub += "…";
+        ctx.fillText(sub, x + TREE_CARD_W / 2, y + TREE_POSTER_H * 0.83);
+
+        // Bottom metadata bar with dashed divider
+        ctx.fillStyle = "rgba(15, 23, 42, 0.72)";
+        ctx.fillRect(x, y + TREE_POSTER_H, TREE_CARD_W, TREE_CARD_H - TREE_POSTER_H);
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.25)";
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(x + 8, y + TREE_POSTER_H);
+        ctx.lineTo(x + TREE_CARD_W - 8, y + TREE_POSTER_H);
+        ctx.stroke();
+
+        ctx.setLineDash([]);
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = "600 11px 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(spec.hint, x + TREE_CARD_W / 2, y + TREE_POSTER_H + (TREE_CARD_H - TREE_POSTER_H) / 2);
+        ctx.restore();
+
+        // Outer crisp dashed frame
+        roundRectPath(ctx, x, y, TREE_CARD_W, TREE_CARD_H, R);
+        ctx.setLineDash([7, 5]);
+        ctx.strokeStyle = spec.accent;
+        ctx.lineWidth = (pulseActive && pulseTargetId === GHOST_PULSE_ID) ? 2.8 : 2;
+        ctx.stroke();
+
+        if (pulseActive && pulseTargetId === GHOST_PULSE_ID) {
+            const expand = pulseT * 12;
+            const alpha = Math.max(0, (1 - pulseT) * 0.85);
+            ctx.setLineDash([7, 5]);
+            roundRectPath(ctx, x - expand, y - expand, TREE_CARD_W + expand * 2, TREE_CARD_H + expand * 2, R + expand * 0.5);
+            ctx.strokeStyle = spec.accent;
+            ctx.globalAlpha = alpha;
+            ctx.lineWidth = 2.4;
+            ctx.stroke();
+        }
+        ctx.restore();
+    }
+
+    function drawTreeCanvas() {
+        if (typeof treeCanvas.getContext !== "function") return;
+        const ctx = treeCanvas.getContext("2d");
+        if (!ctx) return;
+
+        const { w: cssW, h: cssH } = getCanvasCssSize();
+        // Use higher HiDPI ceiling (up to 3x) so canvas text stays razor-sharp even under ComfyUI canvas zoom
+        const dpr = Math.min(Math.max((typeof window !== "undefined" ? window.devicePixelRatio : 1) || 1, 2), 3);
+        const targetW = Math.round(cssW * dpr);
+        const targetH = Math.round(cssH * dpr);
+        if (treeCanvas.width !== targetW || treeCanvas.height !== targetH) {
+            treeCanvas.width = targetW;
+            treeCanvas.height = targetH;
+        }
+
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, cssW, cssH);
+
+        // 1. Clean Flat Dark Canvas + Subtle Crisp Grid Dots
+        ctx.fillStyle = "#111216";
+        ctx.fillRect(0, 0, cssW, cssH);
+
+        const dotStep = Math.max(14, 24 * treeZoom);
+        const offX = ((camX % dotStep) + dotStep) % dotStep;
+        const offY = ((camY % dotStep) + dotStep) % dotStep;
+        ctx.fillStyle = "#262934";
+        for (let gx = offX; gx < cssW; gx += dotStep) {
+            for (let gy = offY; gy < cssH; gy += dotStep) {
+                ctx.fillRect(Math.round(gx), Math.round(gy), 1.5, 1.5);
+            }
+        }
+
+        if (treeScene.placed.length === 0 && !treeScene.ghostNode) return;
+
+        ctx.save();
+        ctx.translate(camX, camY);
+        ctx.scale(treeZoom, treeZoom);
+
+        // 1.5 Whisper-Soft Swimlane Track (only softly fades in while panning/snapping)
+        if ((isPanningCanvas || physicsRafId != null) && treeScene.placed.length > 0) {
+            const rowPitch = TREE_CARD_H + TREE_ROW_GAP;
+            const worldTopRow = Math.max(0, Math.round((-camY + SNAP_MARGIN - TREE_PAD_Y * treeZoom) / (rowPitch * treeZoom)));
+            const laneY = TREE_PAD_Y + worldTopRow * rowPitch - 10;
+            const b = getTreeWorldBounds();
+            ctx.save();
+            roundRectPath(ctx, b.minX - 18, laneY, b.width + 36, TREE_CARD_H + 20, 16);
+            ctx.fillStyle = "rgba(255, 255, 255, 0.026)";
+            ctx.fill();
+            ctx.strokeStyle = "rgba(255, 255, 255, 0.07)";
+            ctx.lineWidth = 1 / treeZoom;
+            ctx.stroke();
+            ctx.restore();
+        }
+
+        // 2. Crisp Cubic Bezier Storyline Rails + Hover Branch Preview + Selection Pulse Flash
+        const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+        const pulseElapsed = pulseStartTime ? (nowMs - pulseStartTime) : PULSE_DURATION_MS + 1;
+        const pulseActive = pulseElapsed >= 0 && pulseElapsed < PULSE_DURATION_MS;
+        const pulseT = pulseActive ? (pulseElapsed / PULSE_DURATION_MS) : 1;
+        // Double-beat flash intensity (crisp peak then smooth decay)
+        const pulseIntensity = pulseActive ? Math.sin(pulseT * Math.PI) * (0.65 + 0.35 * Math.cos(pulseT * Math.PI * 3)) : 0;
+
+        const hoverBranchIds = getHoveredBranchIds();
+        const orderedEdges = [
+            ...treeScene.edges.filter(e => !e.inPath),
+            ...treeScene.edges.filter(e => e.inPath),
+        ];
+        for (const edge of orderedEdges) {
+            const x1 = edge.from.x + TREE_CARD_W;
+            const y1 = edge.from.y + TREE_CARD_H / 2;
+            const x2 = edge.toX;
+            const y2 = edge.toY + TREE_CARD_H / 2;
+            const mx = (x1 + x2) / 2;
+            const isHoverPreviewEdge = !edge.inPath && hoverBranchIds.has(edge.from.item.id) && hoverBranchIds.has(edge.toId);
+
+            ctx.save();
+            ctx.beginPath();
+            ctx.moveTo(x1, y1);
+            ctx.bezierCurveTo(mx, y1, mx, y2, x2, y2);
+            if (edge.isSceneCut) {
+                ctx.setLineDash([6, 5]);
+                ctx.strokeStyle = edge.inPath ? "#f59e0b" : (isHoverPreviewEdge ? "#fbbf24" : "#92400e");
+                ctx.lineWidth = edge.inPath ? 2.8 : 2.0;
+            } else if (edge.inPath) {
+                ctx.strokeStyle = "#3b82f6";
+                ctx.lineWidth = 3;
+            } else if (isHoverPreviewEdge) {
+                ctx.strokeStyle = "#94a3b8";
+                ctx.lineWidth = 2.4;
+            } else {
+                ctx.strokeStyle = "#2e3340";
+                ctx.lineWidth = 1.8;
+            }
+            ctx.lineCap = "round";
+            ctx.stroke();
+
+            // Traveling luminous confirmation flash along the newly selected storyline!
+            if (edge.inPath && pulseActive && pulseIntensity > 0.02) {
+                ctx.beginPath();
+                ctx.moveTo(x1, y1);
+                ctx.bezierCurveTo(mx, y1, mx, y2, x2, y2);
+                ctx.strokeStyle = `rgba(191, 219, 254, ${Math.min(1, pulseIntensity * 1.15).toFixed(3)})`;
+                ctx.lineWidth = 3 + pulseIntensity * 3.5;
+                ctx.stroke();
+            }
+
+            // Crisp port anchor dots on active & hover-preview junctions
+            if (edge.inPath || isHoverPreviewEdge) {
+                const dotColor = edge.isSceneCut
+                    ? (edge.inPath ? "#fbbf24" : "#f59e0b")
+                    : (edge.inPath ? (pulseActive ? "#bfdbfe" : "#3b82f6") : "#94a3b8");
+                ctx.fillStyle = dotColor;
+                ctx.beginPath();
+                ctx.arc(x1, y1, 3.5, 0, Math.PI * 2);
+                ctx.arc(x2, y2, 3.5, 0, Math.PI * 2);
+                ctx.fill();
+            }
+
+            // Scene-cut or mid-clip branch cut badge on edge
+            if (edge.isSceneCut || edge.cutSec != null) {
+                const badgeTxt = edge.isSceneCut ? t("treeEdgeSceneCutBadge") : `✂️ ${edge.cutSec.toFixed(1)}s`;
+                ctx.setLineDash([]);
+                ctx.font = "700 10px 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif";
+                const bw = ctx.measureText(badgeTxt).width + 12;
+                const bh = 18;
+                const bx = mx - bw / 2;
+                const by = (y1 + y2) / 2 - bh / 2;
+                roundRectPath(ctx, bx, by, bw, bh, 5);
+                if (edge.isSceneCut) {
+                    ctx.fillStyle = edge.inPath ? "#78350f" : "#271b0c";
+                    ctx.fill();
+                    ctx.strokeStyle = edge.inPath ? "#fbbf24" : "#b45309";
+                    ctx.lineWidth = 1;
+                    ctx.stroke();
+                    ctx.fillStyle = "#fde68a";
+                } else {
+                    ctx.fillStyle = edge.inPath ? "#1e3a8a" : "#181a20";
+                    ctx.fill();
+                    ctx.strokeStyle = edge.inPath ? "#60a5fa" : "#475569";
+                    ctx.lineWidth = 1;
+                    ctx.stroke();
+                    ctx.fillStyle = edge.inPath ? "#e0f2fe" : "#cbd5e1";
+                }
+                ctx.textAlign = "center";
+                ctx.textBaseline = "middle";
+                ctx.fillText(badgeTxt, mx, (y1 + y2) / 2 + 0.5);
+            }
+            ctx.restore();
+        }
+
+        // 3. Storyboard Poster Cards
+        for (const entry of treeScene.placed) {
+            const clip = entry.item.clip;
+            const isHovered = hoveredCardId === entry.item.id;
+            const isInHoverBranch = hoverBranchIds.has(clip.clip_id);
+            const isActive = treeScene.currentSelection === clip.clip_id || (
+                ["latest", "auto", "", "0", "default"].includes(String(treeScene.currentSelection || "").toLowerCase()) &&
+                treeScene.pathIds.size > 0 &&
+                entry.item.id === treeScene.latestActiveId
+            );
+            const isInPath = treeScene.pathIds.has(clip.clip_id);
+            const isStartNode = treeScene.hasValidCustomStart && treeScene.customStartId === clip.clip_id;
+            const isInExportRange = treeScene.exportRangeIds.has(clip.clip_id);
+            const stepNum = treeScene.exportOrderMap ? treeScene.exportOrderMap.get(clip.clip_id) : null;
+
+            ctx.save();
+            if (!isInPath && treeScene.pathIds.size > 0 && !isHovered) {
+                ctx.globalAlpha = isInHoverBranch ? 0.94 : 0.68;
+            }
+
+            const x = entry.x;
+            const y = entry.y;
+            const R = 13;
+
+            // Flat Card Base (zero muddy drop shadows)
+            roundRectPath(ctx, x, y, TREE_CARD_W, TREE_CARD_H, R);
+            ctx.fillStyle = "#1b1e26";
+            ctx.fill();
+
+            // Clipped Card Interior
+            ctx.save();
+            roundRectPath(ctx, x, y, TREE_CARD_W, TREE_CARD_H, R);
+            ctx.clip();
+
+            // Poster Image or Live Hover Video Frame (drawn UNDERNEATH pills & action buttons!)
+            ctx.fillStyle = "#0b0e15";
+            ctx.fillRect(x, y, TREE_CARD_W, TREE_POSTER_H);
+            const isPlayingLiveVid = hoverVidClipId === entry.item.id &&
+                canvasHoverVideo &&
+                (canvasHoverVideo.readyState || 0) >= 2 &&
+                !canvasHoverVideo.paused;
+            const isScrubbingThis = !isPlayingLiveVid &&
+                scrubVidClipId === entry.item.id &&
+                canvasHoverVideo &&
+                (canvasHoverVideo.readyState || 0) >= 2;
+            if (isPlayingLiveVid || isScrubbingThis) {
+                const vw = canvasHoverVideo.videoWidth || 16;
+                const vh = canvasHoverVideo.videoHeight || 9;
+                const sc = Math.max(TREE_CARD_W / vw, TREE_POSTER_H / vh);
+                const dw = vw * sc;
+                const dh = vh * sc;
+                ctx.drawImage(canvasHoverVideo, x + (TREE_CARD_W - dw) / 2, y + (TREE_POSTER_H - dh) / 2, dw, dh);
+            } else {
+                const posterUrl = clip.tail_frame_url || clip.thumbnail_url;
+                const img = getCachedPoster(posterUrl);
+                if (img) {
+                    drawImageCover(ctx, img, x, y, TREE_CARD_W, TREE_POSTER_H);
+                } else {
+                    ctx.fillStyle = "#334155";
+                    ctx.font = "600 22px system-ui, sans-serif";
+                    ctx.textAlign = "center";
+                    ctx.textBaseline = "middle";
+                    ctx.fillText("🎬", x + TREE_CARD_W / 2, y + TREE_POSTER_H / 2);
+                }
+            }
+
+            // Dark Vignette for Crisp Overlays
+            const vig = ctx.createLinearGradient(x, y, x, y + TREE_POSTER_H);
+            vig.addColorStop(0, "rgba(6, 9, 15, 0.62)");
+            vig.addColorStop(0.45, "rgba(6, 9, 15, 0)");
+            vig.addColorStop(1, "rgba(6, 9, 15, 0.78)");
+            ctx.fillStyle = vig;
+            ctx.fillRect(x, y, TREE_CARD_W, TREE_POSTER_H);
+
+            // Visual Kept-vs-Discarded Track on Active Card when Mid-Clip Branching is Set
+            const activeCutVal = Number(branchCutWidget?.value || 0);
+            if (isActive && activeCutVal > 0 && activeScrubClip && activeScrubClip.clip_id === clip.clip_id && activeCutPoints.length >= 2) {
+                const totalBodyF = activeCutPoints[activeCutPoints.length - 1].bodyFrames;
+                const cutRatio = Math.max(0.05, Math.min(0.95, activeCutVal / Math.max(1, totalBodyF)));
+                const splitX = x + cutRatio * TREE_CARD_W;
+                const trackY = y + TREE_POSTER_H - 6;
+                ctx.fillStyle = "rgba(15, 23, 42, 0.85)";
+                ctx.fillRect(splitX, trackY, x + TREE_CARD_W - splitX, 6);
+                ctx.fillStyle = "#3b82f6";
+                ctx.fillRect(x, trackY, splitX - x, 6);
+                ctx.fillStyle = "#fbbf24";
+                ctx.fillRect(splitX - 1.5, trackY - 3, 3, 9);
+
+                const cutFps = Number(clip.fps) > 0 ? Number(clip.fps) : 24;
+                const cutSecTxt = `✂️ ${(activeCutVal / cutFps).toFixed(1)}s`;
+                ctx.font = "700 11px 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif";
+                const pillW = ctx.measureText(cutSecTxt).width + 12;
+                const pillX = Math.max(x + 8, Math.min(x + TREE_CARD_W - pillW - 8, splitX - pillW / 2));
+                const pillY = trackY - 24;
+                roundRectPath(ctx, pillX, pillY, pillW, 20, 5);
+                ctx.fillStyle = "#1e3a8a";
+                ctx.fill();
+                ctx.strokeStyle = "#60a5fa";
+                ctx.lineWidth = 1;
+                ctx.stroke();
+                ctx.fillStyle = "#ffffff";
+                ctx.textAlign = "center";
+                ctx.textBaseline = "middle";
+                ctx.fillText(cutSecTxt, pillX + pillW / 2, pillY + 10.5);
+            }
+
+            // Top-Left Shot Title Pill (Crisp High-Contrast Flat Pill)
+            const shotLabel = String(clip.shot_tag || "Shot");
+            ctx.font = "700 14px 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif";
+            const maxTitleW = 128;
+            let drawTitle = shotLabel;
+            while (drawTitle.length > 2 && ctx.measureText(drawTitle).width > maxTitleW) {
+                drawTitle = drawTitle.slice(0, -1);
+            }
+            if (drawTitle !== shotLabel) drawTitle += "…";
+            const titlePillW = Math.min(maxTitleW + 18, ctx.measureText(drawTitle).width + 18);
+            roundRectPath(ctx, x + 8, y + 8, titlePillW, 25, 6);
+            ctx.fillStyle = "#111318";
+            ctx.fill();
+            ctx.fillStyle = "#ffffff";
+            ctx.textAlign = "left";
+            ctx.textBaseline = "middle";
+            ctx.fillText(drawTitle, x + 17, y + 21);
+
+            // Top-Right Duration Pill
+            const durVal = Number(clip.duration_seconds);
+            const durText = Number.isFinite(durVal) ? `${durVal.toFixed(1)}s` : `${clip.frames || 124}f`;
+            ctx.font = "700 12px 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif";
+            const durW = ctx.measureText(durText).width + 14;
+            roundRectPath(ctx, x + TREE_CARD_W - durW - 8, y + 8, durW, 25, 6);
+            ctx.fillStyle = "#111318";
+            ctx.fill();
+            ctx.fillStyle = "#f1f5f9";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(durText, x + TREE_CARD_W - durW / 2 - 8, y + 21);
+
+            // Hover Action Buttons (Flat Solid High-Contrast Pills)
+            if (isHovered || isStartNode) {
+                const btns = computeEntryButtons(entry);
+                for (const b of btns) {
+                    if (!isHovered && !b.activeStart) continue;
+                    const isBtnHot = hoveredAction && hoveredAction.entry === entry && hoveredAction.kind === b.type;
+                    roundRectPath(ctx, b.x, b.y, b.w, b.h, 6);
+                    if (b.activeStart) {
+                        ctx.fillStyle = "#d97706";
+                    } else if (isBtnHot && b.danger) {
+                        ctx.fillStyle = "#dc2626";
+                    } else if (isBtnHot) {
+                        ctx.fillStyle = "#2563eb";
+                    } else {
+                        ctx.fillStyle = "#181a20";
+                    }
+                    ctx.fill();
+                    ctx.strokeStyle = b.activeStart ? "#fbbf24" : "#4b5563";
+                    ctx.lineWidth = 1;
+                    ctx.stroke();
+
+                    ctx.fillStyle = "#ffffff";
+                    ctx.font = "700 12px 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif";
+                    ctx.textAlign = "center";
+                    ctx.textBaseline = "middle";
+                    ctx.fillText(b.label, b.x + b.w / 2, b.y + b.h / 2 + 0.5);
+                }
+            }
+
+            // Bottom 44px Metadata Strip (Flat Solid Surface)
+            ctx.fillStyle = isInExportRange ? "#1f2430" : "#1b1e26";
+            ctx.fillRect(x, y + TREE_POSTER_H, TREE_CARD_W, TREE_CARD_H - TREE_POSTER_H);
+
+            // 5 Interactive Stars
+            const rating = Number(clip.rating || 3);
+            ctx.font = "16px system-ui, sans-serif";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            const starMidY = y + TREE_POSTER_H + (TREE_CARD_H - TREE_POSTER_H) / 2;
+            for (let s = 1; s <= 5; s++) {
+                const sx = x + 19 + (s - 1) * 19;
+                ctx.fillStyle = s <= rating ? "#fbbf24" : "#3f4654";
+                ctx.fillText("★", sx, starMidY);
+            }
+
+            // Right Status Indicator (with export step sequence #1, #2...)
+            if (isActive) {
+                const activeBadgeText = stepNum ? `#${stepNum}` : t("canvasActiveBadge");
+                const activeBadgeW = activeBadgeText.length > 3 ? 52 : 46;
+                roundRectPath(ctx, x + TREE_CARD_W - activeBadgeW - 10, starMidY - 11, activeBadgeW, 22, 6);
+                ctx.fillStyle = "#2563eb";
+                ctx.fill();
+                ctx.fillStyle = "#ffffff";
+                ctx.font = "700 12px 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif";
+                ctx.textAlign = "center";
+                ctx.fillText(activeBadgeText, x + TREE_CARD_W - activeBadgeW / 2 - 10, starMidY + 0.5);
+            } else if (isInExportRange && stepNum) {
+                roundRectPath(ctx, x + TREE_CARD_W - 44, starMidY - 10, 34, 20, 5);
+                ctx.fillStyle = "#1e3a8a";
+                ctx.fill();
+                ctx.fillStyle = "#bfdbfe";
+                ctx.font = "700 11px system-ui, sans-serif";
+                ctx.textAlign = "center";
+                ctx.fillText(`#${stepNum}`, x + TREE_CARD_W - 27, starMidY + 0.5);
+            }
+            ctx.restore(); // end clip
+
+            // Crisp Flat Card Border + Expanding Selection Confirm Ring
+            roundRectPath(ctx, x, y, TREE_CARD_W, TREE_CARD_H, R);
+            if (isActive) {
+                ctx.strokeStyle = pulseActive ? "#93c5fd" : "#3b82f6";
+                ctx.lineWidth = pulseActive ? 3.2 : 2.5;
+            } else if (isStartNode) {
+                ctx.strokeStyle = "#f59e0b";
+                ctx.lineWidth = 2.5;
+            } else if (isInExportRange) {
+                ctx.strokeStyle = pulseActive ? "#60a5fa" : "#3b82f6";
+                ctx.lineWidth = pulseActive ? 2.2 : 1.6;
+            } else if (isHovered || isInHoverBranch) {
+                ctx.strokeStyle = "#94a3b8";
+                ctx.lineWidth = 1.6;
+            } else {
+                ctx.strokeStyle = "#2e3340";
+                ctx.lineWidth = 1.2;
+            }
+            ctx.stroke();
+
+            if (isActive && pulseActive && pulseTargetId === clip.clip_id) {
+                const expand = pulseT * 12;
+                const alpha = Math.max(0, (1 - pulseT) * 0.85);
+                ctx.save();
+                roundRectPath(ctx, x - expand, y - expand, TREE_CARD_W + expand * 2, TREE_CARD_H + expand * 2, R + expand * 0.5);
+                ctx.strokeStyle = `rgba(147, 197, 253, ${alpha.toFixed(3)})`;
+                ctx.lineWidth = 2.5;
+                ctx.stroke();
+                ctx.restore();
+            }
+
+            // Branch Collapse Pill on Right Edge
+            const cRect = computeCollapseRect(entry);
+            if (cRect) {
+                const isCHot = hoveredAction && hoveredAction.entry === entry && hoveredAction.kind === "collapse";
+                roundRectPath(ctx, cRect.x, cRect.y, cRect.w, cRect.h, 999);
+                ctx.fillStyle = cRect.isCollapsed ? "#0284c7" : (isCHot ? "#2563eb" : "#182030");
+                ctx.fill();
+                ctx.strokeStyle = cRect.isCollapsed ? "#38bdf8" : "rgba(255, 255, 255, 0.24)";
+                ctx.lineWidth = 1.4;
+                ctx.stroke();
+                ctx.fillStyle = "#f8fafc";
+                ctx.font = "700 12px system-ui, sans-serif";
+                ctx.textAlign = "center";
+                ctx.textBaseline = "middle";
+                ctx.fillText(cRect.isCollapsed ? `+${cRect.descCount}` : "−", cRect.x + cRect.w / 2, cRect.y + cRect.h / 2 + 0.5);
+            }
+
+            ctx.restore();
+        }
+
+        // 3.5 Virtual Next-Shot Ghost Edge + Ghost Card
+        if (treeScene.ghostEdge) {
+            const ge = treeScene.ghostEdge;
+            const x1 = ge.from.x + TREE_CARD_W;
+            const y1 = ge.from.y + TREE_CARD_H / 2;
+            const x2 = ge.toX;
+            const y2 = ge.toY + TREE_CARD_H / 2;
+            const mx = (x1 + x2) / 2;
+            ctx.save();
+            ctx.setLineDash([7, 5]);
+            ctx.beginPath();
+            ctx.moveTo(x1, y1);
+            ctx.bezierCurveTo(mx, y1, mx, y2, x2, y2);
+            ctx.strokeStyle = ge.accent;
+            ctx.lineWidth = 2.4;
+            ctx.lineCap = "round";
+            ctx.stroke();
+            ctx.fillStyle = ge.accent;
+            ctx.beginPath();
+            ctx.arc(x1, y1, 3.5, 0, Math.PI * 2);
+            ctx.arc(x2, y2, 3.5, 0, Math.PI * 2);
+            ctx.fill();
+            if (ge.isSceneCut || ge.cutSec != null) {
+                const badgeTxt = ge.isSceneCut ? t("treeEdgeSceneCutBadge") : `✂️ ${ge.cutSec.toFixed(1)}s`;
+                ctx.setLineDash([]);
+                ctx.font = "700 10px 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif";
+                const bw = ctx.measureText(badgeTxt).width + 12;
+                const bh = 18;
+                roundRectPath(ctx, mx - bw / 2, (y1 + y2) / 2 - bh / 2, bw, bh, 5);
+                ctx.fillStyle = ge.isSceneCut ? "#78350f" : "#0369a1";
+                ctx.fill();
+                ctx.strokeStyle = ge.accent;
+                ctx.lineWidth = 1;
+                ctx.stroke();
+                ctx.fillStyle = "#f8fafc";
+                ctx.textAlign = "center";
+                ctx.textBaseline = "middle";
+                ctx.fillText(badgeTxt, mx, (y1 + y2) / 2 + 0.5);
+            }
+            ctx.restore();
+        }
+        if (treeScene.ghostNode) {
+            drawGhostCanvasNode(ctx, treeScene.ghostNode, pulseActive, pulseT);
+        }
+
+        ctx.restore();
+
+        // 4. Auto-Appearing Flat Minimap (bottom-left corner when tree exceeds viewport!)
+        const b = getTreeWorldBounds();
+        const needsMinimap = shouldShowMinimap(b, treeZoom, cssW, cssH);
+        if (needsMinimap) {
+            const mmW = MINIMAP_W;
+            const mmH = MINIMAP_H;
+            const mmX = MINIMAP_MARGIN_LEFT;
+            const mmY = cssH - mmH - MINIMAP_MARGIN_BOTTOM;
+            const mmPad = 8;
+            const scale = Math.min((mmW - mmPad * 2) / Math.max(1, b.width), (mmH - mmPad * 2) / Math.max(1, b.height));
+            const offWorldX = mmX + (mmW - b.width * scale) / 2 - b.minX * scale;
+            const offWorldY = mmY + (mmH - b.height * scale) / 2 - b.minY * scale;
+            minimapRect = { x: mmX, y: mmY, w: mmW, h: mmH, scale, offWorldX, offWorldY };
+
+            ctx.save();
+            roundRectPath(ctx, mmX, mmY, mmW, mmH, 8);
+            ctx.fillStyle = "rgba(24, 26, 32, 0.94)";
+            ctx.fill();
+            ctx.strokeStyle = "#353b4a";
+            ctx.lineWidth = 1;
+            ctx.stroke();
+            ctx.clip();
+
+            for (const p of treeScene.placed) {
+                const px = offWorldX + p.x * scale;
+                const py = offWorldY + p.y * scale;
+                const pw = Math.max(3, TREE_CARD_W * scale);
+                const ph = Math.max(2, TREE_CARD_H * scale);
+                ctx.fillStyle = treeScene.exportRangeIds.has(p.item.id) ? "#3b82f6" : "#475569";
+                ctx.fillRect(px, py, pw, ph);
+            }
+            if (treeScene.ghostNode) {
+                const g = treeScene.ghostNode;
+                ctx.strokeStyle = g.spec?.accent || "#60a5fa";
+                ctx.lineWidth = 1;
+                ctx.setLineDash([2, 2]);
+                ctx.strokeRect(
+                    offWorldX + g.x * scale,
+                    offWorldY + g.y * scale,
+                    Math.max(3, TREE_CARD_W * scale),
+                    Math.max(2, TREE_CARD_H * scale)
+                );
+                ctx.setLineDash([]);
+            }
+
+            // Current Viewport Box on Minimap
+            const vpWorldX = -camX / treeZoom;
+            const vpWorldY = -camY / treeZoom;
+            const vpWorldW = cssW / treeZoom;
+            const vpWorldH = cssH / treeZoom;
+            ctx.strokeStyle = "#ffffff";
+            ctx.lineWidth = 1.4;
+            ctx.strokeRect(
+                offWorldX + vpWorldX * scale,
+                offWorldY + vpWorldY * scale,
+                vpWorldW * scale,
+                vpWorldH * scale
+            );
+            ctx.restore();
+        } else {
+            minimapRect = null;
+        }
+
+        // Keep animating smoothly while hover video or selection pulse is active
+        if ((hoverVidClipId || pulseActive) && !disposed && currentView === "tree") {
+            requestCanvasDraw();
+        }
+    }
+
+    function getTreeWorldBounds() {
+        if (!treeScene.placed.length && !treeScene.ghostNode) return { minX: 0, minY: 0, maxX: 0, maxY: 0, width: 0, height: 0 };
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (const p of treeScene.placed) {
+            if (p.x < minX) minX = p.x;
+            if (p.y < minY) minY = p.y;
+            if (p.x + TREE_CARD_W > maxX) maxX = p.x + TREE_CARD_W;
+            if (p.y + TREE_CARD_H > maxY) maxY = p.y + TREE_CARD_H;
+        }
+        if (treeScene.ghostNode) {
+            const g = treeScene.ghostNode;
+            if (g.x < minX) minX = g.x;
+            if (g.y < minY) minY = g.y;
+            if (g.x + TREE_CARD_W > maxX) maxX = g.x + TREE_CARD_W;
+            if (g.y + TREE_CARD_H > maxY) maxY = g.y + TREE_CARD_H;
+        }
+        return { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY };
+    }
+
+    const SNAP_MARGIN = 28;
+    const MINIMAP_W = 148;
+    const MINIMAP_H = 82;
+    const MINIMAP_MARGIN_LEFT = 16;
+    const MINIMAP_MARGIN_BOTTOM = 14;
+    const HUD_SAFE_BOTTOM = 72;
+    const MINIMAP_SAFE_BOTTOM = MINIMAP_H + MINIMAP_MARGIN_BOTTOM + 20;
+    const MAGNET_ZONE = 18;
+    let velX = 0;
+    let velY = 0;
+    let lastPanClientX = 0;
+    let lastPanClientY = 0;
+    let lastPanTime = 0;
+    let physicsRafId = null;
+    let camAnim = null;
+
+    function shouldShowMinimap(bounds = getTreeWorldBounds(), zoomVal = treeZoom, cssW = getCanvasCssSize().w, cssH = getCanvasCssSize().h) {
+        return treeScene.placed.length > 4 && (bounds.width * zoomVal > cssW + 40 || bounds.height * zoomVal > cssH + 40);
+    }
+
+    function getCanvasSafeInsets(zoomVal = treeZoom, bounds = getTreeWorldBounds(), cssSize = getCanvasCssSize()) {
+        const { w: cssW, h: cssH } = cssSize;
+        const hasMinimap = shouldShowMinimap(bounds, zoomVal, cssW, cssH);
+        const rawBottom = hasMinimap ? MINIMAP_SAFE_BOTTOM : HUD_SAFE_BOTTOM;
+        const maxSafeBottom = Math.max(SNAP_MARGIN, Math.floor(cssH * 0.42));
+        return {
+            top: SNAP_MARGIN,
+            left: SNAP_MARGIN,
+            right: SNAP_MARGIN,
+            bottom: Math.min(rawBottom, maxSafeBottom),
+        };
+    }
+
+    function stopCameraPhysics() {
+        if (physicsRafId != null && typeof cancelAnimationFrame === "function") {
+            cancelAnimationFrame(physicsRafId);
+        }
+        physicsRafId = null;
+        camAnim = null;
+        zoomAnimTarget = null;
+        velX = 0;
+        velY = 0;
+    }
+
+    function getCameraSnapRange(zoomVal = treeZoom) {
+        if (!treeScene.placed.length && !treeScene.ghostNode) return { minX: 0, maxX: 0, minY: 0, maxY: 0 };
+        const cssSize = getCanvasCssSize();
+        const { w: cssW, h: cssH } = cssSize;
+        const b = getTreeWorldBounds();
+        const insets = getCanvasSafeInsets(zoomVal, b, cssSize);
+        const scaledW = b.width * zoomVal;
+        const scaledH = b.height * zoomVal;
+
+        let minX, maxX;
+        if (scaledW + insets.left + insets.right <= cssW) {
+            minX = maxX = insets.left - b.minX * zoomVal;
+        } else {
+            minX = cssW - insets.right - b.maxX * zoomVal;
+            maxX = insets.left - b.minX * zoomVal;
+        }
+
+        let minY, maxY;
+        if (scaledH + insets.top + insets.bottom <= cssH) {
+            minY = maxY = insets.top - b.minY * zoomVal;
+        } else {
+            minY = cssH - insets.bottom - b.maxY * zoomVal;
+            maxY = insets.top - b.minY * zoomVal;
+        }
+        return { minX, maxX, minY, maxY };
+    }
+
+    // Apple UIScrollView-exact hyperbolic rubber-band curve (zero janky hitch!)
+    function iosRubberBand(overscroll, dim) {
+        const c = 0.55;
+        const abs = Math.abs(overscroll);
+        const damped = (1.0 - (1.0 / ((abs * c / Math.max(120, dim)) + 1.0))) * Math.max(120, dim);
+        return overscroll < 0 ? -damped : damped;
+    }
+
+    function applyMagneticDrag(rawVal, minVal, maxVal, viewportDim = 600) {
+        if (rawVal < minVal) {
+            return minVal + iosRubberBand(rawVal - minVal, viewportDim);
+        }
+        if (rawVal > maxVal) {
+            return maxVal + iosRubberBand(rawVal - maxVal, viewportDim);
+        }
+        return rawVal;
+    }
+
+    function clampCamera() {
+        if (!treeScene.placed.length && !treeScene.ghostNode) return;
+        const r = getCameraSnapRange();
+        camX = Math.max(r.minX, Math.min(r.maxX, camX));
+        camY = Math.max(r.minY, Math.min(r.maxY, camY));
+    }
+
+    function animateCameraTo(targetX, targetY, targetZoom = treeZoom, durationMs = 200) {
+        stopCameraPhysics();
+        if (typeof requestAnimationFrame !== "function" || typeof performance === "undefined") {
+            camX = targetX;
+            camY = targetY;
+            treeZoom = targetZoom;
+            zoomResetBtn.innerText = `${Math.round(treeZoom * 100)}%`;
+            requestCanvasDraw();
+            return;
+        }
+        camAnim = {
+            startX: camX,
+            startY: camY,
+            startZoom: treeZoom,
+            targetX,
+            targetY,
+            targetZoom,
+            startTime: performance.now(),
+            duration: durationMs,
+        };
+        const step = (now) => {
+            if (disposed || !camAnim) {
+                physicsRafId = null;
+                return;
+            }
+            const t = Math.min(1, (now - camAnim.startTime) / camAnim.duration);
+            const ease = 1 - Math.pow(1 - t, 3); // Smooth ease-out cubic
+            camX = camAnim.startX + (camAnim.targetX - camAnim.startX) * ease;
+            camY = camAnim.startY + (camAnim.targetY - camAnim.startY) * ease;
+            treeZoom = camAnim.startZoom + (camAnim.targetZoom - camAnim.startZoom) * ease;
+            zoomResetBtn.innerText = `${Math.round(treeZoom * 100)}%`;
+            requestCanvasDraw();
+            if (t < 1) {
+                physicsRafId = requestAnimationFrame(step);
+            } else {
+                camX = camAnim.targetX;
+                camY = camAnim.targetY;
+                treeZoom = camAnim.targetZoom;
+                zoomResetBtn.innerText = `${Math.round(treeZoom * 100)}%`;
+                camAnim = null;
+                physicsRafId = null;
+                requestCanvasDraw();
+            }
+        };
+        physicsRafId = requestAnimationFrame(step);
+    }
+
+    // True dt-independent iOS UIScrollView deceleration + critically-damped spring physics
+    // Butter-smooth at 60Hz, 120Hz, 144Hz, and 240Hz!
+    function startInertiaAndMagneticSnap() {
+        if (typeof requestAnimationFrame !== "function" || typeof performance === "undefined") {
+            clampCamera();
+            requestCanvasDraw();
+            return;
+        }
+        if (physicsRafId != null) cancelAnimationFrame(physicsRafId);
+        camAnim = null;
+
+        let lastTs = performance.now();
+        const TAU = 0.325;        // Apple UIScrollView normal deceleration time constant (seconds)
+        const SPRING_K = 260;     // Critically damped spring stiffness
+        const SPRING_C = 32;      // Damping (~2 * sqrt(260) => zero ugly overshoot!)
+
+        const tick = (now) => {
+            if (disposed || isPanningCanvas) {
+                physicsRafId = null;
+                return;
+            }
+            const dt = Math.min(0.04, Math.max(0.001, (now - lastTs) / 1000));
+            lastTs = now;
+
+            const r = getCameraSnapRange();
+            const rowPitchPx = (TREE_CARD_H + TREE_ROW_GAP) * treeZoom;
+            const colPitchPx = (TREE_CARD_W + TREE_COL_GAP) * treeZoom;
+
+            // 1. Exponential velocity decay (px/sec)
+            const decay = Math.exp(-dt / TAU);
+            velX *= decay;
+            velY *= decay;
+
+            // 2. Compute smooth magnetic target when overscrolled or coasting gently near a swimlane
+            let targetX = null;
+            if (camX < r.minX) targetX = r.minX;
+            else if (camX > r.maxX) targetX = r.maxX;
+            else if (Math.abs(velX) < 110) {
+                if (Math.abs(camX - r.minX) < MAGNET_ZONE) targetX = r.minX;
+                else if (Math.abs(camX - r.maxX) < MAGNET_ZONE) targetX = r.maxX;
+                else if (colPitchPx > 40) {
+                    const colIdx = Math.round((r.maxX - camX) / colPitchPx);
+                    const colTarget = Math.max(r.minX, Math.min(r.maxX, r.maxX - colIdx * colPitchPx));
+                    if (Math.abs(camX - colTarget) < 28) targetX = colTarget;
+                }
+            }
+
+            let targetY = null;
+            if (camY < r.minY) targetY = r.minY;
+            else if (camY > r.maxY) targetY = r.maxY;
+            else if (Math.abs(velY) < 120) {
+                if (Math.abs(camY - r.minY) < MAGNET_ZONE) targetY = r.minY;
+                else if (Math.abs(camY - r.maxY) < MAGNET_ZONE) targetY = r.maxY;
+                else if (rowPitchPx > 40) {
+                    const rowIdx = Math.round((r.maxY - camY) / rowPitchPx);
+                    const rowTarget = Math.max(r.minY, Math.min(r.maxY, r.maxY - rowIdx * rowPitchPx));
+                    if (Math.abs(camY - rowTarget) < rowPitchPx * 0.34) targetY = rowTarget;
+                }
+            }
+
+            // 3. Critically-damped spring integration when pulling to target, else pure iOS coasting
+            if (targetX !== null) {
+                const forceX = SPRING_K * (targetX - camX) - SPRING_C * velX;
+                velX += forceX * dt;
+            }
+            if (targetY !== null) {
+                const forceY = SPRING_K * (targetY - camY) - SPRING_C * velY;
+                velY += forceY * dt;
+            }
+
+            camX += velX * dt;
+            camY += velY * dt;
+
+            requestCanvasDraw();
+
+            const errX = targetX !== null ? Math.abs(targetX - camX) : 0;
+            const errY = targetY !== null ? Math.abs(targetY - camY) : 0;
+            const speed = Math.hypot(velX, velY);
+            if (speed > 4 || errX > 0.35 || errY > 0.35) {
+                physicsRafId = requestAnimationFrame(tick);
+            } else {
+                if (targetX !== null) camX = targetX;
+                if (targetY !== null) camY = targetY;
+                velX = 0;
+                velY = 0;
+                physicsRafId = null;
+                requestCanvasDraw();
+            }
+        };
+        physicsRafId = requestAnimationFrame(tick);
+    }
+
+    function focusCanvasOnGhost(animate = true) {
+        const g = treeScene?.ghostNode;
+        if (!g) {
+            centerCanvasOnActive(false, animate);
+            return;
+        }
+        const { w: cssW, h: cssH } = getCanvasCssSize();
+        const r = getCameraSnapRange(treeZoom);
+        const anchorRatioX = treeScene.ghostEdge?.from ? 0.62 : 0.50;
+        let tx = cssW * anchorRatioX - (g.x + TREE_CARD_W / 2) * treeZoom;
+        let ty = cssH * 0.46 - (g.y + TREE_CARD_H / 2) * treeZoom;
+        tx = Math.max(r.minX, Math.min(r.maxX, tx));
+        ty = Math.max(r.minY, Math.min(r.maxY, ty));
+        triggerSelectionPulse(GHOST_PULSE_ID);
+        if (animate) {
+            animateCameraTo(tx, ty, treeZoom, 210);
+        } else {
+            stopCameraPhysics();
+            camX = tx;
+            camY = ty;
+            requestCanvasDraw();
+        }
+    }
+
+    function centerCanvasOnActive(resetZoom = false, animate = true) {
+        const targetZoom = resetZoom ? 1.0 : treeZoom;
+        const { w: cssW, h: cssH } = getCanvasCssSize();
+        const target = treeScene.placed.find(p => p.item.id === treeScene.currentSelection) ||
+            treeScene.placed.find(p => p.item.id === treeScene.latestActiveId) ||
+            treeScene.placed[0] ||
+            treeScene.ghostNode;
+        let tx = 0, ty = 0;
+        if (target) {
+            const r = getCameraSnapRange(targetZoom);
+            tx = cssW * 0.50 - (target.x + TREE_CARD_W / 2) * targetZoom;
+            ty = cssH * 0.46 - (target.y + TREE_CARD_H / 2) * targetZoom;
+            tx = Math.max(r.minX, Math.min(r.maxX, tx));
+            ty = Math.max(r.minY, Math.min(r.maxY, ty));
+        }
+        if (animate) {
+            animateCameraTo(tx, ty, targetZoom, 210);
+        } else {
+            stopCameraPhysics();
+            treeZoom = targetZoom;
+            camX = tx;
+            camY = ty;
+            zoomResetBtn.innerText = `${Math.round(treeZoom * 100)}%`;
+            requestCanvasDraw();
+        }
+    }
+
+    function fitTreeToViewport() {
+        if (!treeScene.placed.length && !treeScene.ghostNode) return;
+        const cssSize = getCanvasCssSize();
+        const { w: cssW, h: cssH } = cssSize;
+        const b = getTreeWorldBounds();
+        const padSide = 32;
+        const padTop = 32;
+        const padBottom = Math.min(HUD_SAFE_BOTTOM, Math.max(32, Math.floor(cssH * 0.25)));
+        const fitX = (cssW - padSide * 2) / Math.max(1, b.width);
+        const fitY = (cssH - padTop - padBottom) / Math.max(1, b.height);
+        const fit = +Math.min(fitX, fitY).toFixed(2);
+        const targetZoom = Math.max(0.35, Math.min(1.05, fit));
+        let tx = (cssW - b.width * targetZoom) / 2 - b.minX * targetZoom;
+        let ty = padTop + (cssH - padTop - padBottom - b.height * targetZoom) / 2 - b.minY * targetZoom;
+        // Clips are listed newest first; collapsed or filtered ones are not placed.
+        const newest = fit < 0.35 && treeScene._ghostLayoutMeta.clips.map(c => treeScene.placed.find(p => p.item.id === c.clip_id)).find(Boolean);
+        if (newest) {
+            tx = cssW * 0.50 - (newest.x + TREE_CARD_W / 2) * targetZoom;
+            ty = cssH * 0.46 - (newest.y + TREE_CARD_H / 2) * targetZoom;
+        }
+        animateCameraTo(tx, ty, targetZoom, 220);
+    }
+
+    // Only a new clip, another project or Clear All moves the view; otherwise the user's zoom and pan stay put.
+    function settleCamera() {
+        const focusGhost = pendingFocusGhost;
+        pendingFocusGhost = false;
+        // A hidden panel has no size to fit, so the resize observer retries once it is shown.
+        treeScene.fitOnShow = pendingFit && (treeContainer.clientWidth === 0 || treeContainer.clientHeight === 0);
+        if (treeScene.fitOnShow) return;
+        if (pendingFit) {
+            pendingFit = false;
+            fitTreeToViewport();
+        } else if (focusGhost) {
+            focusCanvasOnGhost(true);
+        } else {
+            requestCanvasDraw();
+        }
+    }
+
+    // Liquid spring-smoothed zoom (accumulates wheel target, interpolates smoothly at any Hz)
+    let zoomAnimTarget = null;
+    function applyTreeZoom(newZoom, anchorLocalX = null, anchorLocalY = null, instant = false) {
+        const clamped = Math.max(0.35, Math.min(1.5, +newZoom.toFixed(3)));
+        const { w: cssW, h: cssH } = getCanvasCssSize();
+        let ax = anchorLocalX;
+        let ay = anchorLocalY;
+        if (ax == null || ay == null) {
+            const activeEntry = treeScene.placed.find(p => p.item.id === treeScene.currentSelection) ||
+                treeScene.placed.find(p => p.item.id === treeScene.latestActiveId) ||
+                treeScene.placed[0];
+            if (activeEntry) {
+                ax = camX + (activeEntry.x + TREE_CARD_W / 2) * treeZoom;
+                ay = camY + (activeEntry.y + TREE_CARD_H / 2) * treeZoom;
+                ax = Math.max(60, Math.min(cssW - 60, ax));
+                ay = Math.max(60, Math.min(cssH - 60, ay));
+            } else {
+                ax = cssW / 2;
+                ay = cssH / 2;
+            }
+        }
+        if (instant || typeof requestAnimationFrame !== "function" || typeof performance === "undefined") {
+            stopCameraPhysics();
+            const wx = (ax - camX) / treeZoom;
+            const wy = (ay - camY) / treeZoom;
+            treeZoom = clamped;
+            camX = ax - wx * treeZoom;
+            camY = ay - wy * treeZoom;
+            zoomResetBtn.innerText = `${Math.round(treeZoom * 100)}%`;
+            requestCanvasDraw();
+            return;
+        }
+        const worldX = (ax - camX) / treeZoom;
+        const worldY = (ay - camY) / treeZoom;
+        zoomAnimTarget = { zoom: clamped, ax, ay, worldX, worldY };
+        if (physicsRafId != null) cancelAnimationFrame(physicsRafId);
+        camAnim = null;
+        velX = 0;
+        velY = 0;
+        let lastTs = performance.now();
+        const tickZoom = (now) => {
+            if (disposed || isPanningCanvas || !zoomAnimTarget) {
+                physicsRafId = null;
+                return;
+            }
+            const dt = Math.min(0.04, Math.max(0.001, (now - lastTs) / 1000));
+            lastTs = now;
+            const alpha = 1 - Math.exp(-dt * 18); // Liquid spring convergence
+            treeZoom += (zoomAnimTarget.zoom - treeZoom) * alpha;
+            camX = zoomAnimTarget.ax - zoomAnimTarget.worldX * treeZoom;
+            camY = zoomAnimTarget.ay - zoomAnimTarget.worldY * treeZoom;
+            zoomResetBtn.innerText = `${Math.round(treeZoom * 100)}%`;
+            requestCanvasDraw();
+            if (Math.abs(zoomAnimTarget.zoom - treeZoom) > 0.002) {
+                physicsRafId = requestAnimationFrame(tickZoom);
+            } else {
+                treeZoom = zoomAnimTarget.zoom;
+                camX = zoomAnimTarget.ax - zoomAnimTarget.worldX * treeZoom;
+                camY = zoomAnimTarget.ay - zoomAnimTarget.worldY * treeZoom;
+                zoomResetBtn.innerText = `${Math.round(treeZoom * 100)}%`;
+                zoomAnimTarget = null;
+                physicsRafId = null;
+                startInertiaAndMagneticSnap();
+            }
+        };
+        physicsRafId = requestAnimationFrame(tickZoom);
+    }
+
+    focusActiveHudBtn.onclick = (e) => { e?.stopPropagation?.(); centerCanvasOnActive(true); };
+    fitAllHudBtn.onclick = (e) => { e?.stopPropagation?.(); fitTreeToViewport(); };
+    rootSortHudBtn.onclick = (e) => {
+        e?.stopPropagation?.();
+        rootSortDesc = !rootSortDesc;
+        if (!node.properties) node.properties = {};
+        node.properties.clip_bin_root_sort_desc = rootSortDesc;
+        rootSortHudBtn.className = "minimax-hud-btn" + (rootSortDesc ? " minimax-hud-toggle-on" : "");
+        rootSortHudBtn.innerText = t(rootSortDesc ? "sortRootsNewest" : "sortRootsOldest");
+        loadClips();
+    };
+    zoomOutBtn.onclick = (e) => { e?.stopPropagation?.(); applyTreeZoom(treeZoom - 0.15); };
+    zoomInBtn.onclick = (e) => { e?.stopPropagation?.(); applyTreeZoom(treeZoom + 0.15); };
+    zoomResetBtn.onclick = (e) => { e?.stopPropagation?.(); centerCanvasOnActive(true); };
+    canvasHud.appendChild(focusActiveHudBtn);
+    canvasHud.appendChild(fitAllHudBtn);
+    canvasHud.appendChild(rootSortHudBtn);
+    canvasHud.appendChild(hudSep);
+    zoomGroup.appendChild(zoomOutBtn);
+    zoomGroup.appendChild(zoomResetBtn);
+    zoomGroup.appendChild(zoomInBtn);
+    canvasHud.appendChild(zoomGroup);
+    ["pointerdown", "mousedown", "wheel"].forEach(evtName => {
+        canvasHud.addEventListener(evtName, (e) => e?.stopPropagation?.());
+    });
+    canvasStage.appendChild(canvasHud);
+
+    function eventToCanvasCoords(e) {
+        const rect = treeCanvas.getBoundingClientRect?.() || { left: 0, top: 0, width: 780, height: 560 };
+        const { w: cssW, h: cssH } = getCanvasCssSize();
+        const scaleX = rect.width ? (cssW / rect.width) : 1;
+        const scaleY = rect.height ? (cssH / rect.height) : 1;
+        const localX = (e.clientX - rect.left) * scaleX;
+        const localY = (e.clientY - rect.top) * scaleY;
+        return {
+            localX,
+            localY,
+            worldX: (localX - camX) / treeZoom,
+            worldY: (localY - camY) / treeZoom,
+        };
+    }
+
+    // Block ComfyUI LiteGraph PointerEvents so dragging/clicking inside the tree NEVER moves the outer node!
+    ["pointerdown", "pointermove", "pointerup"].forEach(evtName => {
+        treeCanvas.addEventListener(evtName, (e) => e?.stopPropagation?.());
+    });
+
+    function jumpCameraFromMinimap(localX, localY) {
+        if (!minimapRect) return;
+        const { w: cssW, h: cssH } = getCanvasCssSize();
+        const worldX = (localX - minimapRect.offWorldX) / minimapRect.scale;
+        const worldY = (localY - minimapRect.offWorldY) / minimapRect.scale;
+        camX = cssW / 2 - worldX * treeZoom;
+        camY = cssH / 2 - worldY * treeZoom;
+        clampCamera();
+        requestCanvasDraw();
+    }
+
+    function isInsideMinimap(localX, localY) {
+        return Boolean(
+            minimapRect &&
+            localX >= minimapRect.x && localX <= minimapRect.x + minimapRect.w &&
+            localY >= minimapRect.y && localY <= minimapRect.y + minimapRect.h
+        );
+    }
+
+    treeCanvas.addEventListener("mousedown", (e) => {
+        e?.stopPropagation?.();
+        treeCanvas.focus?.();
+        if (projectPopoverOpen) {
+            projectPopoverOpen = false;
+            projPopover.style.display = "none";
+            projTriggerBtn.className = "minimax-proj-trigger";
+        }
+        if (e.button !== 0 && e.button !== 1) return;
+        stopCameraPhysics();
+        const { localX, localY } = eventToCanvasCoords(e);
+        if (isInsideMinimap(localX, localY)) {
+            isDraggingMinimap = true;
+            stopCanvasHoverVideo();
+            jumpCameraFromMinimap(localX, localY);
+            treeCanvas.style.cursor = "crosshair";
+            return;
+        }
+        isPanningCanvas = true;
+        pointerMovedDist = 0;
+        panStartClientX = e.clientX;
+        panStartClientY = e.clientY;
+        lastPanClientX = e.clientX;
+        lastPanClientY = e.clientY;
+        lastPanTime = typeof performance !== "undefined" ? performance.now() : Date.now();
+        panOriginCamX = camX;
+        panOriginCamY = camY;
+        treeCanvas.style.cursor = "grabbing";
+    });
+
+    treeCanvas.addEventListener("mousemove", (e) => {
+        e?.stopPropagation?.();
+        if (isDraggingMinimap) {
+            const { localX, localY } = eventToCanvasCoords(e);
+            jumpCameraFromMinimap(localX, localY);
+            return;
+        }
+        if (isPanningCanvas) {
+            const dx = e.clientX - panStartClientX;
+            const dy = e.clientY - panStartClientY;
+            pointerMovedDist = Math.hypot(dx, dy);
+            if (pointerMovedDist > 4) {
+                stopCanvasHoverVideo();
+                const rect = treeCanvas.getBoundingClientRect?.();
+                const { w: cssW, h: cssH } = getCanvasCssSize();
+                const sx = rect && rect.width ? (cssW / rect.width) : 1;
+                const sy = rect && rect.height ? (cssH / rect.height) : 1;
+
+                const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+                const dtSec = Math.max(0.006, (now - lastPanTime) / 1000);
+                const stepX = (e.clientX - lastPanClientX) * sx;
+                const stepY = (e.clientY - lastPanClientY) * sy;
+                // Smooth EMA velocity in px/sec (clamped for natural iOS flick feel)
+                const instVx = Math.max(-2800, Math.min(2800, stepX / dtSec));
+                const instVy = Math.max(-2800, Math.min(2800, stepY / dtSec));
+                velX = velX * 0.35 + instVx * 0.65;
+                velY = velY * 0.35 + instVy * 0.65;
+                lastPanClientX = e.clientX;
+                lastPanClientY = e.clientY;
+                lastPanTime = now;
+
+                const r = getCameraSnapRange();
+                // Pure 1:1 finger-locked drag with subtle axis stabilization & iOS hyperbolic rubber-band
+                let effDx = dx * sx;
+                let effDy = dy * sy;
+                const absDx = Math.abs(effDx);
+                const absDy = Math.abs(effDy);
+                if (absDx > absDy * 1.6 && absDy < 20) {
+                    effDy *= 0.2;
+                    velY *= 0.3;
+                } else if (absDy > absDx * 1.6 && absDx < 20) {
+                    effDx *= 0.25;
+                    velX *= 0.3;
+                }
+                camX = applyMagneticDrag(panOriginCamX + effDx, r.minX, r.maxX, cssW);
+                camY = applyMagneticDrag(panOriginCamY + effDy, r.minY, r.maxY, cssH);
+                requestCanvasDraw();
+            }
+            return;
+        }
+        const { localX, localY, worldX, worldY } = eventToCanvasCoords(e);
+        if (isInsideMinimap(localX, localY)) {
+            const hadHover = hoveredCardId !== null || hoveredAction !== null;
+            hoveredCardId = null;
+            hoveredAction = null;
+            stopCanvasHoverVideo();
+            treeCanvas.style.cursor = "pointer";
+            if (hadHover) requestCanvasDraw();
+            return;
+        }
+        const hit = hitTestCanvas(worldX, worldY);
+        const nextCardId = hit?.entry?.item?.id || null;
+        const prevKey = `${hoveredCardId}|${hoveredAction?.kind}`;
+        hoveredCardId = nextCardId;
+        hoveredAction = hit;
+        treeCanvas.style.cursor = hit ? "pointer" : "grab";
+        if (hit && hit.entry) {
+            scheduleCanvasHoverVideo(hit.entry);
+        } else {
+            stopCanvasHoverVideo();
+        }
+        if (`${hoveredCardId}|${hoveredAction?.kind}` !== prevKey) {
+            requestCanvasDraw();
+        }
+    });
+
+    const handleCanvasPointerUp = async (e) => {
+        if (!isPanningCanvas) return;
+        isPanningCanvas = false;
+        treeCanvas.style.cursor = "grab";
+        if (pointerMovedDist > 6) {
+            startInertiaAndMagneticSnap();
+            return;
+        }
+
+        const { localX, localY, worldX, worldY } = eventToCanvasCoords(e);
+        if (isInsideMinimap(localX, localY)) return;
+        const hit = hitTestCanvas(worldX, worldY);
+        if (!hit) return;
+
+        const clip = hit.entry.item.clip;
+        if (hit.kind === "collapse") {
+            if (collapsedNodes.has(clip.clip_id)) collapsedNodes.delete(clip.clip_id);
+            else collapsedNodes.add(clip.clip_id);
+            loadClips();
+        } else if (hit.kind === "pin") {
+            const isStartNode = treeScene.hasValidCustomStart && treeScene.customStartId === clip.clip_id;
+            if (exportStartWidget) {
+                exportStartWidget.value = isStartNode ? "" : clip.clip_id;
+                exportStartWidget.callback?.(exportStartWidget.value);
+            }
+            triggerSelectionPulse(clip.clip_id);
+            showCanvasToast(isStartNode ? t("toastRestoreFullChain") : t("toastSetExportStart", { tag: clip.shot_tag || clip.clip_id.slice(-6) }));
+            loadClips();
+        } else if (hit.kind === "detail") {
+            stopCanvasHoverVideo();
+            openVideoModal(clip, treeScene.projectName);
+        } else if (hit.kind === "delete") {
+            stopCanvasHoverVideo();
+            const ok = confirm(t("confirmDeleteClip", { tag: clip.shot_tag || clip.clip_id }));
+            if (!ok) return;
+            try {
+                const resp = await api.fetchApi("/minimax/clip_bin/delete", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ project: treeScene.projectName, clip_id: clip.clip_id })
+                });
+                if (resp.ok && (await resp.json()).success) {
+                    if (treeScene.currentSelection === clip.clip_id && selectionWidget) {
+                        selectSourceClip("latest", 0);
+                        updateSelectionDisplay("latest");
+                    }
+                    showCanvasToast(t("toastDeleted", { tag: clip.shot_tag || clip.clip_id.slice(-6) }));
+                    loadClips();
+                }
+            } catch (err) {
+                console.error("[Clip Bin] Failed to delete clip from canvas:", err);
+            }
+        } else if (hit.kind === "star") {
+            try {
+                const resp = await api.fetchApi("/minimax/clip_bin/rate", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ project: treeScene.projectName, clip_id: clip.clip_id, rating: hit.star })
+                });
+                if (resp.ok) {
+                    clip.rating = hit.star;
+                    showCanvasToast(t("toastRated", { tag: clip.shot_tag || t("shotFallback"), star: hit.star }));
+                    requestCanvasDraw();
+                }
+            } catch (err) {
+                console.error("[Clip Bin] Failed to update rating from canvas:", err);
+            }
+        } else if (hit.kind === "card") {
+            selectSourceClip(clip.clip_id, 0);
+            updateSelectionDisplay(clip.shot_tag ? `${clip.shot_tag} (${clip.clip_id.slice(-8)})` : clip.clip_id);
+            triggerSelectionPulse(clip.clip_id);
+            showCanvasToast(t("toastSelected", { tag: clip.shot_tag || clip.clip_id.slice(-6) }));
+            loadClips();
+        }
+    };
+
+    const onWindowMouseUp = () => {
+        if (isDraggingMinimap) {
+            isDraggingMinimap = false;
+            treeCanvas.style.cursor = "grab";
+            return;
+        }
+        if (!isPanningCanvas) return;
+        isPanningCanvas = false;
+        treeCanvas.style.cursor = "grab";
+        startInertiaAndMagneticSnap();
+    };
+    window.addEventListener("mouseup", onWindowMouseUp);
+
+    treeCanvas.addEventListener("mouseup", (e) => {
+        e?.stopPropagation?.();
+        if (isDraggingMinimap) {
+            isDraggingMinimap = false;
+            treeCanvas.style.cursor = "grab";
+            return;
+        }
+        handleCanvasPointerUp(e);
+    });
+
+    // Keyboard navigation when canvas is focused: ← Parent, → Child, ↑/↓ Siblings, Space Detail, F Focus
+    treeCanvas.addEventListener("keydown", (e) => {
+        if (currentView !== "tree" || !treeScene.placed.length) return;
+        const activeEntry = treeScene.placed.find(p => p.item.id === treeScene.currentSelection) ||
+            treeScene.placed.find(p => p.item.id === treeScene.latestActiveId) ||
+            treeScene.placed[0];
+        if (!activeEntry) return;
+        const curItem = activeEntry.item;
+        let nextItem = null;
+        if (e.key === "ArrowLeft" && curItem.parent) {
+            nextItem = curItem.parent;
+        } else if (e.key === "ArrowRight" && curItem.children?.length > 0) {
+            nextItem = curItem.children[0];
+        } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+            const siblings = curItem.parent ? curItem.parent.children : treeScene.placed.filter(p => !p.item.parent).map(p => p.item);
+            const idx = siblings.findIndex(s => s.id === curItem.id);
+            if (idx >= 0) {
+                const targetIdx = e.key === "ArrowUp" ? idx - 1 : idx + 1;
+                if (targetIdx >= 0 && targetIdx < siblings.length) nextItem = siblings[targetIdx];
+            }
+        } else if (e.key === " " || e.key === "Enter") {
+            e.preventDefault?.();
+            e.stopPropagation?.();
+            stopCanvasHoverVideo();
+            openVideoModal(curItem.clip, treeScene.projectName);
+            return;
+        } else if (e.key === "f" || e.key === "F") {
+            e.preventDefault?.();
+            e.stopPropagation?.();
+            centerCanvasOnActive(true, true);
+            return;
+        }
+        if (nextItem) {
+            e.preventDefault?.();
+            e.stopPropagation?.();
+            selectSourceClip(nextItem.id, 0);
+            triggerSelectionPulse(nextItem.id);
+            showCanvasToast(t("toastSelected", { tag: nextItem.clip.shot_tag || nextItem.id.slice(-6) }));
+            loadClips();
+        }
+    });
+    treeCanvas.addEventListener("mouseleave", () => {
+        hoveredCardId = null;
+        hoveredAction = null;
+        stopCanvasHoverVideo();
+        const cutVal = Number(branchCutWidget?.value || 0);
+        if (cutVal > 0 && activeScrubClip) {
+            const fps = Number(activeScrubClip.fps) > 0 ? Number(activeScrubClip.fps) : 24;
+            seekCanvasScrubFrame(activeScrubClip, cutVal / fps);
+        }
+        if (!isPanningCanvas) requestCanvasDraw();
+    });
+    treeCanvas.addEventListener("dblclick", (e) => {
+        e?.stopPropagation?.();
+        const { localX, localY, worldX, worldY } = eventToCanvasCoords(e);
+        if (isInsideMinimap(localX, localY)) return;
+        const hit = hitTestCanvas(worldX, worldY);
+        if (hit && hit.entry) {
+            stopCanvasHoverVideo();
+            openVideoModal(hit.entry.item.clip, treeScene.projectName);
+        }
+    });
+    treeCanvas.addEventListener("wheel", (e) => {
+        e?.preventDefault?.();
+        e?.stopPropagation?.();
+        stopCanvasHoverVideo();
+        const { localX, localY, worldX, worldY } = eventToCanvasCoords(e);
+        const hit = isInsideMinimap(localX, localY) ? null : hitTestCanvas(worldX, worldY);
+        let ax = localX;
+        let ay = localY;
+        if (hit && hit.entry) {
+            ax = camX + (hit.entry.x + TREE_CARD_W / 2) * treeZoom;
+            ay = camY + (hit.entry.y + TREE_CARD_H / 2) * treeZoom;
+        }
+        const baseZ = zoomAnimTarget ? zoomAnimTarget.zoom : treeZoom;
+        const factor = e.deltaY < 0 ? 1.12 : (1 / 1.12);
+        applyTreeZoom(baseZ * factor, ax, ay);
+    }, { passive: false });
+
+    let resizeObserver = null;
+    if (typeof ResizeObserver !== "undefined") {
+        resizeObserver = new ResizeObserver(() => (treeScene.fitOnShow ? settleCamera() : requestCanvasDraw()));
+        resizeObserver.observe(treeContainer);
+    }
+
+    // Clicking anywhere on canvas closes project popover cleanly
+    canvasStage.addEventListener("mousedown", () => {
+        if (projectPopoverOpen) {
+            projectPopoverOpen = false;
+            projPopover.style.display = "none";
+            projTriggerBtn.className = "minimax-proj-trigger";
+        }
+    });
+
+    container.appendChild(canvasStage);
+
+    function clearHoverPreview() {
+        clearCanvasScrubFrame();
+        syncDeckScrubPreview(null, null, 0);
+        stopCanvasHoverVideo();
+    }
+
+    function switchView(mode) {
+        currentView = mode;
+        if (!node.properties) node.properties = {};
+        node.properties.clip_bin_view = mode;
+        if (viewModeWidget) {
+            viewModeWidget.value = mode === "tree" ? "Tree (关系树)" : "Deck (卡片流)";
+            viewModeWidget.callback?.(viewModeWidget.value);
+        }
+        deckBtn.className = "minimax-view-btn" + (mode === "deck" ? " active" : "");
+        treeBtn.className = "minimax-view-btn" + (mode === "tree" ? " active" : "");
+        deck.style.display = mode === "deck" ? "flex" : "none";
+        treeContainer.style.display = mode === "tree" ? "block" : "none";
+        canvasHud.style.display = mode === "tree" ? "inline-flex" : "none";
+        focusPathBtn.style.display = mode === "tree" ? "flex" : "none";
+
+        if (mode === "tree" && node.size[0] < 960) {
+            node.setSize([Math.max(node.size[0], 1060), Math.max(node.size[1], 620)]);
+        }
+        loadClips();
+    }
+    deckBtn.onclick = (e) => { e?.stopPropagation?.(); switchView("deck"); };
+    treeBtn.onclick = (e) => { e?.stopPropagation?.(); switchView("tree"); };
+
+    // Footer bar with quick selection reset pills
+    const footer = document.createElement("div");
+    footer.className = "minimax-clip-bin-footer";
+    const selectionInfo = document.createElement("div");
+    selectionInfo.className = "minimax-clip-bin-selection-info";
+    selectionInfo.innerHTML = `${escapeHTML(t("selectedClipPrefix"))}: <span class="minimax-clip-bin-selected-target">${escapeHTML(selectionWidget?.value || "latest")}</span>`;
+
+    const quickPicks = document.createElement("div");
+    quickPicks.className = "minimax-footer-quick-picks";
+    const clearStartBtn = document.createElement("button");
+    clearStartBtn.className = "minimax-quick-pill";
+    clearStartBtn.innerText = t("clearStartBtn");
+    clearStartBtn.title = t("clearStartTitle");
+    clearStartBtn.style.display = "none";
+    clearStartBtn.onclick = (e) => {
+        e?.stopPropagation?.();
+        if (exportStartWidget) {
+            exportStartWidget.value = "";
+            exportStartWidget.callback?.("");
+        }
+        loadClips();
+    };
+    quickPicks.appendChild(clearStartBtn);
+
+    // The planner's Clip Bin bar shows this button and its result messages.
+    const clearAllBtn = document.createElement("button");
+    clearAllBtn.type = "button";
+    clearAllBtn.disabled = true;
+    clearAllBtn.innerText = t("clearAllBtn");
+    clearAllBtn.title = t("clearAllTitle");
+    clearAllBtn.onclick = async (e) => {
+        e?.stopPropagation?.();
+        const project = projectWidget?.value || "Default_Project";
+        clearAllBtn.disabled = true;
+        try {
+            const listed = await api.fetchApi(`/minimax/clip_bin/list?project=${encodeURIComponent(project)}`);
+            if (!listed.ok) throw Error(t("errBackendOffline", { status: listed.status }));
+            const { clips } = await listed.json();
+            if (!clips.length) return;
+            const mb = clips.reduce((sum, c) => sum + c.size_bytes, 0) / 1048576;
+            const size = mb < 1024 ? `${Math.ceil(mb)} MB` : `${(mb / 1024).toFixed(1)} GB`;
+            if (!confirm(t(clips.length === 1 ? "confirmClearOne" : "confirmClearAll", { count: clips.length, project, size }))) return;
+            // An open preview would keep its video file locked on Windows.
+            closeCurrentModal?.();
+            clearHoverPreview();
+            const resp = await api.fetchApi("/minimax/clip_bin/clear", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ project, clip_ids: clips.map(c => c.clip_id) })
+            });
+            if (resp.status === 409) throw Error(t("clearAllBusy"));
+            const { deleted, failed, error } = await resp.json();
+            if (!deleted) throw Error(error || t("errBackendOffline", { status: resp.status }));
+            if (deleted.length) {
+                pendingFit = true;
+                const pointsAtDeleted = widget => deleted.includes(String(widget?.value || "").trim());
+                if (pointsAtDeleted(exportStartWidget)) {
+                    exportStartWidget.value = "";
+                    exportStartWidget.callback?.("");
+                }
+                if (pointsAtDeleted(selectionWidget) || pointsAtDeleted(sceneCutAfterWidget) || selectionWidget?.value === "latest") {
+                    // Strict mode refuses to render from an empty project.
+                    if (modeWidget) {
+                        modeWidget.value = MODE_OPTIONS[0].value;
+                        modeWidget.callback?.(modeWidget.value);
+                    }
+                    selectSourceClip("latest", 0, "");
+                }
+            }
+            node.notify?.(failed.length
+                ? t("clearAllFailed", { deleted: deleted.length, count: clips.length, project, ids: failed.join(", ") })
+                : t("clearAllDone", { deleted: deleted.length, project }));
+        } catch (err) {
+            console.error("[Clip Bin] Failed to clear project:", err);
+            node.notify?.(err.message);
+        } finally {
+            clearAllBtn.disabled = !lastLoadedClips.length;
+            loadClips();
+        }
+    };
+    node._minimaxClearAllBtn = clearAllBtn;
+
+    footerControlsReady = true;
+
+    let isExportSubmitting = false;
+    let lastExportLabel = t("exportOnlyBtn");
+    let lastExportTitle = t("exportOnlyTitleDefault");
+    let lastExportEnabled = false;
+
+    function applyExportButtonState() {
+        if (isExportSubmitting) return;
+        exportOnlyBtn.disabled = !lastExportEnabled;
+        // Inside the planner this button joins the saved videos; it needs no decoder node.
+        exportOnlyBtn.innerText = node.joinClips ? lastExportLabel.replace("Export Only", "Join clips").replace("仅导出", "合并镜头") : lastExportLabel;
+        exportOnlyBtn.title = node.joinClips ? "Join the saved clips up to the selected one into a single MP4 (no sampling)" : lastExportTitle;
+    }
+
+    const exportOnlyBtn = document.createElement("button");
+    exportOnlyBtn.className = "minimax-export-only-btn";
+    exportOnlyBtn.innerText = lastExportLabel;
+    exportOnlyBtn.title = lastExportTitle;
+    exportOnlyBtn.disabled = true;
+    exportOnlyBtn.onclick = async (e) => {
+        e?.stopPropagation?.();
+        if (exportOnlyBtn.disabled || isExportSubmitting) return;
+        isExportSubmitting = true;
+        exportOnlyBtn.disabled = true;
+        exportOnlyBtn.innerText = t("exportSubmitting");
+        try {
+            const res = await (node.joinClips?.() ?? runLineageExportOnly(node));
+            if (res.ok) {
+                exportOnlyBtn.innerText = t("exportQueued");
+                setTimeout(() => {
+                    isExportSubmitting = false;
+                    applyExportButtonState();
+                }, 1500);
+            } else {
+                const msg = res.reason === "no_lineage_decoder"
+                    ? t("exportNoDecoderTitle")
+                    : t("exportNoGraphTitle");
+                exportOnlyBtn.innerText = t("exportNoDecoder");
+                exportOnlyBtn.title = msg;
+                setTimeout(() => {
+                    isExportSubmitting = false;
+                    applyExportButtonState();
+                }, 2200);
+            }
+        } catch (err) {
+            console.error("[Clip Bin] Export-only queue failed:", err);
+            exportOnlyBtn.innerText = t("exportFailed");
+            setTimeout(() => {
+                isExportSubmitting = false;
+                applyExportButtonState();
+            }, 2000);
+        }
+    };
+    quickPicks.appendChild(exportOnlyBtn);
+
+    function syncDeckScrubPreview(clip, pt, totalBodyFrames) {
+        deckCardRefs.forEach((ref, cid) => {
+            const isTarget = Boolean(clip && pt && !pt.isEnd && cid === clip.clip_id);
+            if (ref.card) {
+                const baseCls = String(ref.card.className || "").replace(/\bis-branch-cut\b/g, "").trim();
+                ref.card.className = isTarget ? `${baseCls} is-branch-cut`.trim() : baseCls;
+            }
+            if (!isTarget) {
+                if (ref.cutOverlay) ref.cutOverlay.style.display = "none";
+                if (ref.scrubVideo) {
+                    try {
+                        ref.scrubVideo.pause?.();
+                        ref.scrubVideo.src = "";
+                        ref.scrubVideo.remove?.();
+                    } catch (_) {}
+                    ref.scrubVideo = null;
+                }
+                return;
+            }
+            const ratioPct = Math.max(5, Math.min(95, (pt.bodyFrames / Math.max(1, totalBodyFrames)) * 100));
+            const pillPct = Math.max(18, Math.min(82, ratioPct));
+            if (ref.cutOverlay) {
+                ref.cutOverlay.style.display = "block";
+                ref.cutFill.style.width = `${ratioPct.toFixed(2)}%`;
+                ref.cutTick.style.left = `${ratioPct.toFixed(2)}%`;
+                ref.cutPill.style.left = `${pillPct.toFixed(2)}%`;
+                ref.cutPill.innerText = `✂️ ${pt.sec.toFixed(1)}s`;
+            }
+            if (clip.has_video && clip.video_url) {
+                if (!ref.scrubVideo) {
+                    const sv = document.createElement("video");
+                    sv.className = "minimax-clip-scrub-video";
+                    sv.src = clip.video_url;
+                    sv.muted = true;
+                    sv.playsInline = true;
+                    sv.preload = "auto";
+                    sv.addEventListener("loadeddata", () => {
+                        if (ref.pendingSeekSec != null) {
+                            try {
+                                const dur = Number(sv.duration);
+                                const safeT = Number.isFinite(dur) && dur > 0.08
+                                    ? Math.min(dur - 0.04, ref.pendingSeekSec)
+                                    : ref.pendingSeekSec;
+                                sv.pause?.();
+                                sv.currentTime = Math.max(0, safeT);
+                            } catch (_) {}
+                            ref.pendingSeekSec = null;
+                        }
+                    });
+                    ref.thumbWrap.appendChild(sv);
+                    ref.scrubVideo = sv;
+                }
+                ref.pendingSeekSec = Math.max(0, Number(pt.sec || 0));
+                try {
+                    ref.scrubVideo.pause?.();
+                    if ((ref.scrubVideo.readyState || 0) >= 1) {
+                        const dur = Number(ref.scrubVideo.duration);
+                        const safeT = Number.isFinite(dur) && dur > 0.08
+                            ? Math.min(dur - 0.04, ref.pendingSeekSec)
+                            : ref.pendingSeekSec;
+                        ref.scrubVideo.currentTime = Math.max(0, safeT);
+                        ref.pendingSeekSec = null;
+                    }
+                } catch (_) {}
+            }
+        });
+    }
+
+    let deckGhostCardEl = null;
+
+    function computeNextGhostSpec(allClips, currentSelection) {
+        const list = allClips || [];
+        const byId = new Map();
+        list.forEach(c => {
+            if (c && c.clip_id) byId.set(c.clip_id, c);
+        });
+        const mVal = String(modeWidget?.value || "Auto");
+        const normSel = String(currentSelection || "").trim().toLowerCase();
+        const isStrict = mVal.startsWith("Strict");
+        const isForceInit = mVal.startsWith("Force Initial");
+        const isInitialSel = isForceInit || normSel === "initial";
+        const cutAfterId = String(sceneCutAfterWidget?.value || "").trim();
+        const cutParent = cutAfterId ? byId.get(cutAfterId) : null;
+
+        if (isInitialSel && cutParent) {
+            const pTag = cutParent.shot_tag || cutParent.clip_id.slice(-6);
+            return {
+                kind: "scene_cut",
+                parentClip: cutParent,
+                isSceneCut: true,
+                cutSec: null,
+                accent: "#f59e0b",
+                bg: "rgba(38, 27, 11, 0.88)",
+                pillBg: "#78350f",
+                pillText: "#fde68a",
+                icon: "✂️",
+                badge: t("ghostBadgeCut"),
+                title: t("ghostTitleCut"),
+                subtitle: t("ghostSubCut", { tag: pTag }),
+                hint: t("ghostHintCut"),
+            };
+        }
+        if (isInitialSel || (list.length === 0 && !isStrict)) {
+            return {
+                kind: "initial",
+                parentClip: null,
+                isSceneCut: false,
+                cutSec: null,
+                accent: "#10b981",
+                bg: "rgba(12, 34, 27, 0.88)",
+                pillBg: "#065f46",
+                pillText: "#a7f3d0",
+                icon: "✨",
+                badge: t("ghostBadgeInitial"),
+                title: t("ghostTitleInitial"),
+                subtitle: t("ghostSubInitial"),
+                hint: t("ghostHintInitial"),
+            };
+        }
+        if (list.length === 0 && isStrict) {
+            return {
+                kind: "blocked",
+                parentClip: null,
+                isSceneCut: false,
+                cutSec: null,
+                accent: "#ef4444",
+                bg: "rgba(42, 16, 18, 0.88)",
+                pillBg: "#7f1d1d",
+                pillText: "#fecaca",
+                icon: "⚠️",
+                badge: t("ghostBadgeBlocked"),
+                title: t("ghostTitleBlocked"),
+                subtitle: t("ghostSubBlocked"),
+                hint: t("ghostHintBlocked"),
+            };
+        }
+        const isLatestSel = ["latest", "auto", "", "0", "default"].includes(normSel);
+        const srcClip = byId.get(currentSelection) || (isLatestSel ? list[0] : list[0]);
+        const srcTag = srcClip.shot_tag || srcClip.clip_id.slice(-6);
+        const rawCut = Number(branchCutWidget?.value || 0);
+        const fps = Number(srcClip.fps) > 0 ? Number(srcClip.fps) : 24;
+        if (rawCut > 0) {
+            const cutSec = rawCut / fps;
+            const secStr = cutSec.toFixed(1);
+            return {
+                kind: "branch",
+                parentClip: srcClip,
+                isSceneCut: false,
+                cutSec,
+                accent: "#38bdf8",
+                bg: "rgba(14, 31, 51, 0.90)",
+                pillBg: "#0369a1",
+                pillText: "#e0f2fe",
+                icon: "🌿",
+                badge: t("ghostBadgeBranch", { sec: secStr }),
+                title: t("ghostTitleBranch"),
+                subtitle: t("ghostSubBranch", { tag: srcTag, sec: secStr }),
+                hint: t("ghostHintContinue"),
+            };
+        }
+        return {
+            kind: "continue",
+            parentClip: srcClip,
+            isSceneCut: false,
+            cutSec: null,
+            accent: "#60a5fa",
+            bg: "rgba(18, 26, 45, 0.90)",
+            pillBg: "#1d4ed8",
+            pillText: "#dbeafe",
+            icon: "⚡",
+            badge: t("ghostBadgeContinue"),
+            title: t("ghostTitleContinue"),
+            subtitle: t("ghostSubContinue", { tag: srcTag }),
+            hint: t("ghostHintContinue"),
+        };
+    }
+
+    function buildGhostCanvasState(basePlaced, baseEdges, totalRows, allClips, currentSelection) {
+        const spec = computeNextGhostSpec(allClips, currentSelection);
+        let placed = basePlaced || [];
+        let edges = baseEdges || [];
+        let col = 0;
+        let row = Math.max(0, totalRows);
+        let parentEntry = null;
+        if (spec.parentClip && placed.length > 0) {
+            parentEntry = placed.find(p => p.item.id === spec.parentClip.clip_id) || null;
+        }
+        if (parentEntry) {
+            col = parentEntry.col + 1;
+            const occupiedRows = new Set(placed.filter(p => p.col === col).map(p => p.row));
+            row = parentEntry.row;
+            while (occupiedRows.has(row)) {
+                row += 1;
+            }
+        } else if (rootSortDesc && placed.length > 0) {
+            // When newest roots are placed on top, a standalone root ghost belongs at row 0 above existing trees.
+            const dy = TREE_CARD_H + TREE_ROW_GAP;
+            const shiftedMap = new Map();
+            placed = placed.map(entry => {
+                const shifted = { ...entry, row: entry.row + 1, y: entry.y + dy };
+                shiftedMap.set(entry, shifted);
+                return shifted;
+            });
+            edges = edges.map(edge => ({
+                ...edge,
+                from: shiftedMap.get(edge.from) || edge.from,
+                toY: edge.toY + dy,
+            }));
+            row = 0;
+        }
+        const gx = TREE_PAD_X + col * (TREE_CARD_W + TREE_COL_GAP);
+        const gy = TREE_PAD_Y + row * (TREE_CARD_H + TREE_ROW_GAP);
+        const ghostNode = { x: gx, y: gy, col, row, spec };
+        const ghostEdge = parentEntry ? {
+            from: parentEntry,
+            toX: gx,
+            toY: gy,
+            kind: spec.kind,
+            accent: spec.accent,
+            isSceneCut: spec.isSceneCut,
+            cutSec: spec.cutSec,
+        } : null;
+        return { placed, edges, ghostSpec: spec, ghostNode, ghostEdge };
+    }
+
+    function applyDeckGhostContent(cardEl, spec) {
+        if (!cardEl || !spec) return;
+        cardEl.className = `minimax-clip-card ghost-next-card kind-${spec.kind}`;
+        cardEl.innerHTML = `
+            <div class="minimax-ghost-thumb">
+                <div class="minimax-ghost-pill">${escapeHTML(spec.badge)}</div>
+                <div class="minimax-ghost-icon">${escapeHTML(spec.icon)}</div>
+                <div class="minimax-ghost-hint">${escapeHTML(spec.hint)}</div>
+            </div>
+            <div class="minimax-clip-body">
+                <div class="minimax-clip-shot-name">${escapeHTML(spec.title)}</div>
+                <div class="minimax-clip-lineage">${escapeHTML(spec.subtitle)}</div>
+            </div>
+        `;
+    }
+
+    function refreshGhostPreview() {
+        const meta = treeScene?._ghostLayoutMeta;
+        const liveSel = (selectionWidget?.value || "latest").trim();
+        if (meta && currentView === "tree") {
+            const gState = buildGhostCanvasState(meta.placed, meta.edges, meta.totalRows, meta.clips, liveSel);
+            treeScene.currentSelection = liveSel;
+            treeScene.placed = gState.placed;
+            treeScene.edges = gState.edges;
+            treeScene.ghostSpec = gState.ghostSpec;
+            treeScene.ghostNode = gState.ghostNode;
+            treeScene.ghostEdge = gState.ghostEdge;
+            requestCanvasDraw();
+        }
+        if (deckGhostCardEl && currentView === "deck") {
+            const clips = lastLoadedClips || [];
+            applyDeckGhostContent(deckGhostCardEl, computeNextGhostSpec(clips, liveSel));
+        }
+    }
+
+    function renderBranchCutCard(activeClip) {
+        activeScrubClip = activeClip || null;
+        activeCutPoints = activeClip ? computeClipCutPoints(activeClip) : [];
+        if (!activeClip || activeCutPoints.length < 2) {
+            branchCutCard.style.display = "none";
+            clearCanvasScrubFrame();
+            syncDeckScrubPreview(null, null, 0);
+            return;
+        }
+        branchCutCard.style.display = "flex";
+        const maxIdx = activeCutPoints.length - 1;
+        branchCutSlider.min = "0";
+        branchCutSlider.max = String(maxIdx);
+
+        const rawCut = Number(branchCutWidget?.value || 0);
+        let chosenIdx = maxIdx;
+        if (rawCut > 0 && rawCut < activeCutPoints[maxIdx].bodyFrames) {
+            let bestDiff = Infinity;
+            for (let i = 0; i < maxIdx; i++) {
+                const diff = Math.abs(activeCutPoints[i].bodyFrames - rawCut);
+                if (diff < bestDiff) {
+                    bestDiff = diff;
+                    chosenIdx = i;
+                }
+            }
+        } else if (rawCut !== 0) {
+            setBranchCutFrames(0);
+        }
+
+        branchCutSlider.value = String(chosenIdx);
+        const pt = activeCutPoints[chosenIdx];
+        const totalBody = activeCutPoints[maxIdx].bodyFrames;
+        const totalSec = activeCutPoints[maxIdx].sec;
+        if (pt.isEnd) {
+            branchCutCard.className = "minimax-branch-cut-card";
+            branchCutResetBtn.style.display = "none";
+            branchCutStatus.textContent = t("branchCutAtEnd", { sec: totalSec.toFixed(1) });
+            clearCanvasScrubFrame();
+            syncDeckScrubPreview(null, null, totalBody);
+        } else {
+            const dropSec = Math.max(0.1, totalSec - pt.sec);
+            branchCutCard.className = "minimax-branch-cut-card is-cut";
+            branchCutResetBtn.style.display = "inline-flex";
+            branchCutStatus.textContent = t("branchCutAtMid", {
+                sec: pt.sec.toFixed(1),
+                drop: dropSec.toFixed(1),
+            });
+            if (currentView === "tree" && hoveredCardId == null) {
+                seekCanvasScrubFrame(activeClip, pt.sec);
+            }
+            if (currentView === "deck") {
+                syncDeckScrubPreview(activeClip, pt, totalBody);
+            }
+        }
+    }
+
+    branchCutSlider.oninput = (e) => {
+        e?.stopPropagation?.();
+        if (!activeScrubClip || activeCutPoints.length < 2) return;
+        const maxIdx = activeCutPoints.length - 1;
+        const idx = Math.max(0, Math.min(maxIdx, Math.round(Number(branchCutSlider.value || 0))));
+        const pt = activeCutPoints[idx];
+        const totalBody = activeCutPoints[maxIdx].bodyFrames;
+        const totalSec = activeCutPoints[maxIdx].sec;
+        if (pt.isEnd) {
+            setBranchCutFrames(0);
+            branchCutCard.className = "minimax-branch-cut-card";
+            branchCutResetBtn.style.display = "none";
+            branchCutStatus.textContent = t("branchCutAtEnd", { sec: totalSec.toFixed(1) });
+            clearCanvasScrubFrame();
+            syncDeckScrubPreview(null, null, totalBody);
+        } else {
+            setBranchCutFrames(pt.bodyFrames);
+            const dropSec = Math.max(0.1, totalSec - pt.sec);
+            branchCutCard.className = "minimax-branch-cut-card is-cut";
+            branchCutResetBtn.style.display = "inline-flex";
+            branchCutStatus.textContent = t("branchCutAtMid", {
+                sec: pt.sec.toFixed(1),
+                drop: dropSec.toFixed(1),
+            });
+            if (currentView === "tree") {
+                seekCanvasScrubFrame(activeScrubClip, pt.sec);
+            } else {
+                syncDeckScrubPreview(activeScrubClip, pt, totalBody);
+            }
+        }
+        refreshGhostPreview();
+    };
+
+    branchCutResetBtn.onclick = (e) => {
+        e?.stopPropagation?.();
+        setBranchCutFrames(0);
+        clearCanvasScrubFrame();
+        syncDeckScrubPreview(null, null, 0);
+        if (activeScrubClip) renderBranchCutCard(activeScrubClip);
+        refreshGhostPreview();
+        showCanvasToast(t("toastBranchReset"));
+        requestCanvasDraw();
+    };
+
+    function syncFooterAndExportState(allClips, currentSelection) {
+        const normalizedSel = String(currentSelection || "").trim().toLowerCase();
+        const isForceInit = String(modeWidget?.value || "").startsWith("Force Initial");
+        const isInitialSel = isForceInit || normalizedSel === "initial";
+
+        const byId = new Map();
+        (allClips || []).forEach(c => {
+            if (c && c.clip_id) byId.set(c.clip_id, c);
+        });
+
+        const pathClips = [];
+        if (!isInitialSel && allClips && allClips.length > 0) {
+            const isLatestSel = ["latest", "auto", "", "0", "default"].includes(normalizedSel);
+            let cur = byId.get(currentSelection);
+            if (!cur && isLatestSel) {
+                cur = allClips[0];
+            }
+            const seen = new Set();
+            while (cur && !seen.has(cur.clip_id)) {
+                seen.add(cur.clip_id);
+                pathClips.push(cur);
+                cur = cur.parent_clip_id ? byId.get(cur.parent_clip_id) : null;
+            }
+            pathClips.reverse();
+        }
+
+        const activeLeafClip = pathClips.length > 0 ? pathClips[pathClips.length - 1] : null;
+        renderBranchCutCard(activeLeafClip);
+
+        const customStartId = String(exportStartWidget?.value || "").trim();
+        let rangeClips = pathClips;
+        let hasValidCustomStart = false;
+        if (customStartId && pathClips.length > 0) {
+            const sIdx = pathClips.findIndex(c => c.clip_id === customStartId);
+            if (sIdx >= 0) {
+                rangeClips = pathClips.slice(sIdx);
+                hasValidCustomStart = true;
+            } else if (exportStartWidget) {
+                exportStartWidget.value = "";
+            }
+        }
+
+        clearStartBtn.style.display = hasValidCustomStart ? "inline-flex" : "none";
+
+        if (rangeClips.length > 0) {
+            const tags = rangeClips.map(c => escapeHTML(c.shot_tag || c.clip_id.slice(-6)));
+            const chainLabel = tags.length <= 5 ? tags.join(" → ") : `${tags[0]} → … → ${tags[tags.length - 1]}`;
+            const approxFrames = rangeClips.reduce((acc, c, i) => {
+                let f = Number(c.frames || 124);
+                const lf = c.latent_frames != null ? Number(c.latent_frames) : null;
+                const alreadyCropped = lf != null && f < lf;
+                const overlap = (i > 0 && c.link_type !== "scene_cut" && !alreadyCropped) ? Number(c.minimax_prefix_frames || 22) : 0;
+                const nextClip = i + 1 < rangeClips.length ? rangeClips[i + 1] : null;
+                if (nextClip && nextClip.parent_end_frames != null) {
+                    const pEnd = Number(nextClip.parent_end_frames);
+                    if (pEnd > 0) {
+                        f = alreadyCropped ? Math.max(1, pEnd - Number(c.minimax_prefix_frames || 22)) : pEnd;
+                    }
+                }
+                return acc + Math.max(1, f - overlap);
+            }, 0);
+            const approxSec = (approxFrames / 24.0).toFixed(1);
+            const modeTag = rangeClips.length === 1
+                ? t("lineageModeSingle")
+                : (hasValidCustomStart ? t("lineageModeRange") : t("lineageModeFull"));
+            const statsLabel = t("lineageStats", { count: rangeClips.length, sec: approxSec });
+            selectionInfo.innerHTML = `<span class="minimax-lineage-badge">${escapeHTML(modeTag)}</span> <span class="minimax-clip-bin-selected-target">${chainLabel}</span> <span class="minimax-lineage-stats">${escapeHTML(statsLabel)}</span>`;
+
+            lastExportEnabled = true;
+            lastExportLabel = rangeClips.length === 1
+                ? t("exportOnlySingle")
+                : t("exportOnlyMulti", { count: rangeClips.length });
+            lastExportTitle = t("exportOnlyTitleActive", { mode: modeTag, count: rangeClips.length, sec: approxSec });
+        } else {
+            const cutAfterId = String(sceneCutAfterWidget?.value || "").trim();
+            const cutParentClip = cutAfterId ? byId.get(cutAfterId) : null;
+            if (isInitialSel && cutParentClip) {
+                const parentTag = cutParentClip.shot_tag || cutAfterId.slice(-6);
+                selectionInfo.innerHTML = `<span class="minimax-lineage-badge scene-cut">${escapeHTML(t("sceneCutSelectionBadge"))}</span> <span class="minimax-clip-bin-selected-target">${escapeHTML(t("sceneCutSelectionLabel", { tag: parentTag }))}</span>`;
+                lastExportEnabled = true;
+                lastExportLabel = t("exportOnlyBtn");
+                lastExportTitle = t("exportOnlyTitleDefault");
+            } else {
+                updateSelectionDisplay(isInitialSel ? t("initialSelectionLabel") : currentSelection);
+                lastExportEnabled = false;
+                lastExportLabel = t("exportOnlyBtn");
+                lastExportTitle = isInitialSel
+                    ? t("exportOnlyTitleInitial")
+                    : t("exportOnlyTitleEmpty");
+            }
+        }
+        applyExportButtonState();
+        return { rangeClips, hasValidCustomStart };
+    }
+
+    exportCard.appendChild(selectionInfo);
+    exportCard.appendChild(quickPicks);
+
+    // Add DOM widget to node
+    const widget = node.addDOMWidget("clip_bin_gallery", "gallery", container, {
+        serialize: false,
+        hideOnZoom: false,
+    });
+
+    node.imgs = null;
+
+    // Ensure spacious desktop-studio proportions
+    if (isTreePickerNode) {
+        if (node.size[0] < 960 || node.size[1] < 560) {
+            node.setSize?.([Math.max(node.size[0], 1060), Math.max(node.size[1], 620)]);
+        }
+    } else if (node.size[1] > 600 && node.size[0] <= 560) {
+        node.setSize?.([node.size[0] < 500 ? 540 : node.size[0], 380]);
+    } else if (node.size[0] < 540) {
+        node.setSize?.([540, Math.max(node.size[1], 360)]);
+    }
+
+    // Function to render stars
+    function renderStars(rating, clipId, projectName, onRated) {
+        const starWrap = document.createElement("div");
+        starWrap.className = "minimax-clip-rating";
+        for (let i = 1; i <= 5; i++) {
+            const star = document.createElement("span");
+            star.className = `minimax-clip-star ${i <= rating ? "filled" : "empty"}`;
+            star.innerText = "★";
+            star.title = t("starTitle", { star: i });
+            star.onclick = async (e) => {
+                e.stopPropagation();
+                try {
+                    const resp = await api.fetchApi("/minimax/clip_bin/rate", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ project: projectName, clip_id: clipId, rating: i })
+                    });
+                    if (resp.ok && (await resp.json()).success) {
+                        const stars = starWrap.querySelectorAll(".minimax-clip-star");
+                        stars.forEach((s, idx) => {
+                            if (idx + 1 <= i) {
+                                s.className = "minimax-clip-star filled";
+                            } else {
+                                s.className = "minimax-clip-star empty";
+                            }
+                        });
+                        onRated?.(i);
+                    }
+                } catch (err) {
+                    console.error("[Clip Bin] Failed to update rating:", err);
+                }
+            };
+            starWrap.appendChild(star);
+        }
+        return starWrap;
+    }
+
+    // Function to open full-featured audio/video modal preview
+    function openVideoModal(clip, projectName) {
+        const existing = document.getElementById("minimax-video-modal-overlay");
+        if (existing) {
+            existing.closePreview?.();
+            existing.remove();
+        }
+
+        const overlay = document.createElement("div");
+        overlay.id = "minimax-video-modal-overlay";
+        overlay.className = "minimax-video-modal-overlay";
+
+        const modal = document.createElement("div");
+        modal.className = "minimax-video-modal";
+
+        // Modal Header
+        const mHeader = document.createElement("div");
+        mHeader.className = "minimax-modal-header";
+        mHeader.innerHTML = `
+            <div class="minimax-modal-title">
+                <span class="minimax-modal-shot-title">🎬 ${escapeHTML(clip.shot_tag || "Shot")}</span>
+                <span class="minimax-modal-clip-id">${escapeHTML(clip.clip_id)}</span>
+            </div>
+            <button class="minimax-modal-close-btn" title="${escapeHTML(t("modalCloseTitle"))}">✕</button>
+        `;
+
+        // Modal Body
+        const mBody = document.createElement("div");
+        mBody.className = "minimax-modal-body";
+
+        const videoWrap = document.createElement("div");
+        videoWrap.className = "minimax-modal-video-wrap";
+        const video = document.createElement("video");
+        video.className = "minimax-modal-video";
+        video.src = clip.video_url;
+        video.controls = true;
+        video.autoplay = true;
+        video.playsInline = true;
+        videoWrap.appendChild(video);
+
+        const metaPanel = document.createElement("div");
+        metaPanel.className = "minimax-modal-meta";
+        metaPanel.innerHTML = `
+            <div class="minimax-modal-meta-title">${escapeHTML(t("modalMetaTitle"))}</div>
+            <div class="minimax-modal-row">
+                <span class="label">${escapeHTML(t("modalProjectLabel"))}</span>
+                <span class="value">${escapeHTML(projectName)}</span>
+            </div>
+            <div class="minimax-modal-row">
+                <span class="label">${escapeHTML(t("modalSpecsLabel"))}</span>
+                <span class="value">${escapeHTML(t("modalSpecsValue", { frames: clip.frames || 124, sec: clip.duration_seconds || 5.2, fps: clip.fps || 24 }))}</span>
+            </div>
+            <div class="minimax-modal-row">
+                <span class="label">${escapeHTML(t("modalCreatedLabel"))}</span>
+                <span class="value">${escapeHTML(clip.created_at || t("modalUnknown"))}</span>
+            </div>
+            <div class="minimax-modal-row">
+                <span class="label">${escapeHTML(t("modalRatingLabel"))}</span>
+                <span class="value" id="minimax-modal-stars-container"></span>
+            </div>
+            ${clip.parent_clip_id ? `
+            <div class="minimax-modal-row">
+                <span class="label">${escapeHTML(t("modalParentLabel"))}</span>
+                <span class="value parent-link" title="${escapeHTML(clip.parent_clip_id)}">${escapeHTML(clip.parent_clip_id)}</span>
+            </div>` : ""}
+            ${clip.prompt ? `
+            <div class="minimax-modal-prompt-wrap">
+                <div class="minimax-modal-prompt-header">
+                    <div class="label">${escapeHTML(t("modalPromptLabel"))}</div>
+                    <button type="button" class="minimax-modal-copy-prompt-btn" id="minimax-modal-copy-prompt-btn">${escapeHTML(t("modalCopyPromptBtn"))}</button>
+                </div>
+                <div class="prompt-content">${escapeHTML(clip.prompt)}</div>
+            </div>` : ""}
+        `;
+
+        // Interactive rating inside modal
+        const starsContainer = metaPanel.querySelector("#minimax-modal-stars-container");
+        if (starsContainer) {
+            starsContainer.appendChild(renderStars(clip.rating || 3, clip.clip_id, projectName));
+        }
+
+        // Inline timeline order (scene-cut attach/detach) for standalone or scene-cut clips
+        const canReparentSceneCut = !(Number(clip.minimax_prefix_frames || 0) > 0) || clip.link_type === "scene_cut";
+        if (canReparentSceneCut && lastLoadedClips.length > 1) {
+            const orderRow = document.createElement("div");
+            orderRow.className = "minimax-modal-prompt-wrap";
+            const orderLbl = document.createElement("div");
+            orderLbl.className = "label";
+            orderLbl.textContent = t("modalEditOrderLabel");
+            const orderSelect = document.createElement("select");
+            orderSelect.className = "minimax-modal-reparent-select";
+            const optNone = document.createElement("option");
+            optNone.value = "";
+            optNone.textContent = t("modalOrderStandalone");
+            orderSelect.appendChild(optNone);
+
+            // Prevent creating cycles: exclude clip itself and any descendants
+            const childMap = new Map();
+            lastLoadedClips.forEach(c => {
+                const p = c.parent_clip_id || "";
+                if (!childMap.has(p)) childMap.set(p, []);
+                childMap.get(p).push(c.clip_id);
+            });
+            const descendantIds = new Set([clip.clip_id]);
+            const queue = [clip.clip_id];
+            while (queue.length > 0) {
+                const curId = queue.shift();
+                for (const cid of (childMap.get(curId) || [])) {
+                    if (!descendantIds.has(cid)) {
+                        descendantIds.add(cid);
+                        queue.push(cid);
+                    }
+                }
+            }
+            const chronological = [...lastLoadedClips].sort((a, b) =>
+                String(a.created_at || a.clip_id).localeCompare(String(b.created_at || b.clip_id))
+            );
+            chronological.forEach(cand => {
+                if (descendantIds.has(cand.clip_id)) return;
+                const opt = document.createElement("option");
+                opt.value = cand.clip_id;
+                opt.textContent = t("modalOrderAfterClip", { tag: cand.shot_tag || cand.clip_id.slice(-6) });
+                orderSelect.appendChild(opt);
+            });
+            orderSelect.value = clip.parent_clip_id || "";
+            orderSelect.onchange = async () => {
+                const nextParent = orderSelect.value || "";
+                try {
+                    const r = await api.fetchApi("/minimax/clip_bin/reparent", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                            project: projectName,
+                            clip_id: clip.clip_id,
+                            parent_clip_id: nextParent,
+                            link_type: nextParent ? "scene_cut" : "continue",
+                        }),
+                    });
+                    const d = await r.json();
+                    if (d.success) {
+                        clip.parent_clip_id = nextParent || null;
+                        clip.link_type = nextParent ? "scene_cut" : "continue";
+                        showCanvasToast(t("modalReparentToast"));
+                        loadClips();
+                    } else {
+                        showCanvasToast(t("modalReparentErrorToast"));
+                        orderSelect.value = clip.parent_clip_id || "";
+                    }
+                } catch (_) {
+                    showCanvasToast(t("modalReparentErrorToast"));
+                    orderSelect.value = clip.parent_clip_id || "";
+                }
+            };
+            orderRow.appendChild(orderLbl);
+            orderRow.appendChild(orderSelect);
+            metaPanel.appendChild(orderRow);
+        }
+
+        const copyPromptBtn = metaPanel.querySelector("#minimax-modal-copy-prompt-btn");
+        if (copyPromptBtn && clip.prompt) {
+            let copyResetTimer = null;
+            copyPromptBtn.onclick = async () => {
+                let copied = false;
+                try {
+                    if (navigator.clipboard && window.isSecureContext) {
+                        await navigator.clipboard.writeText(clip.prompt);
+                        copied = true;
+                    }
+                } catch (_) {
+                    copied = false;
+                }
+                if (!copied) {
+                    try {
+                        const ta = document.createElement("textarea");
+                        ta.value = clip.prompt;
+                        ta.style.position = "fixed";
+                        ta.style.opacity = "0";
+                        ta.style.pointerEvents = "none";
+                        document.body.appendChild(ta);
+                        ta.focus();
+                        ta.select();
+                        copied = document.execCommand("copy");
+                        document.body.removeChild(ta);
+                    } catch (_) {
+                        copied = false;
+                    }
+                }
+                if (copyResetTimer) clearTimeout(copyResetTimer);
+                copyPromptBtn.textContent = copied ? t("modalCopyPromptDone") : t("modalCopyPromptFail");
+                copyPromptBtn.classList.toggle("copied", copied);
+                copyResetTimer = setTimeout(() => {
+                    copyPromptBtn.textContent = t("modalCopyPromptBtn");
+                    copyPromptBtn.classList.remove("copied");
+                }, 1500);
+            };
+        }
+
+        mBody.appendChild(videoWrap);
+        mBody.appendChild(metaPanel);
+
+        // Modal Footer
+        const mFooter = document.createElement("div");
+        mFooter.className = "minimax-modal-footer";
+
+        const selectBtn = document.createElement("button");
+        selectBtn.className = "minimax-modal-select-btn";
+        selectBtn.innerHTML = escapeHTML(t("modalSelectBtn"));
+        selectBtn.onclick = () => {
+            selectSourceClip(clip.clip_id, 0);
+            updateSelectionDisplay(clip.shot_tag ? `${clip.shot_tag} (${clip.clip_id.slice(-8)})` : clip.clip_id);
+            closeModal();
+            loadClips();
+        };
+
+        const modalCutPoints = computeClipCutPoints(clip);
+        let branchHereBtn = null;
+        if (modalCutPoints.length >= 2) {
+            branchHereBtn = document.createElement("button");
+            branchHereBtn.className = "minimax-modal-branch-btn";
+            const resolveModalCutPoint = () => {
+                const curT = Number(video.currentTime || 0);
+                if (!(curT > 0.05)) return null;
+                return snapCutPointForSeconds(modalCutPoints, curT);
+            };
+            const syncModalBranchBtn = () => {
+                const pt = resolveModalCutPoint();
+                branchHereBtn.innerText = pt && !pt.isEnd
+                    ? t("modalBranchBtnAt", { sec: pt.sec.toFixed(1) })
+                    : t("modalBranchBtnDefault");
+            };
+            syncModalBranchBtn();
+            video.addEventListener("timeupdate", syncModalBranchBtn);
+            video.addEventListener("seeked", syncModalBranchBtn);
+            video.addEventListener("pause", syncModalBranchBtn);
+            branchHereBtn.onclick = () => {
+                const pt = resolveModalCutPoint();
+                const cutFrames = pt && !pt.isEnd ? pt.bodyFrames : 0;
+                selectSourceClip(clip.clip_id, cutFrames);
+                updateSelectionDisplay(clip.shot_tag ? `${clip.shot_tag} (${clip.clip_id.slice(-8)})` : clip.clip_id);
+                triggerSelectionPulse(clip.clip_id);
+                showCanvasToast(cutFrames > 0
+                    ? t("toastBranchCut", { sec: pt.sec.toFixed(1), tag: clip.shot_tag || clip.clip_id.slice(-6) })
+                    : t("toastSelected", { tag: clip.shot_tag || clip.clip_id.slice(-6) }));
+                closeModal();
+                loadClips();
+            };
+        }
+
+        const closeBtn = document.createElement("button");
+        closeBtn.className = "minimax-modal-cancel-btn";
+        closeBtn.innerText = t("modalCloseBtn");
+        closeBtn.onclick = closeModal;
+
+        const modalDelBtn = document.createElement("button");
+        modalDelBtn.className = "minimax-modal-delete-btn";
+        modalDelBtn.innerHTML = escapeHTML(t("modalDeleteBtn"));
+        modalDelBtn.onclick = async () => {
+            const ok = confirm(t("confirmDeleteClip", { tag: clip.shot_tag || clip.clip_id }));
+            if (!ok) return;
+            try {
+                const resp = await api.fetchApi("/minimax/clip_bin/delete", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ project: projectName, clip_id: clip.clip_id })
+                });
+                if (resp.ok && (await resp.json()).success) {
+                    closeModal();
+                    loadClips();
+                }
+            } catch (err) {
+                console.error("[Clip Bin] Modal failed to delete clip:", err);
+            }
+        };
+
+        mFooter.appendChild(modalDelBtn);
+        if (branchHereBtn) {
+            mFooter.appendChild(branchHereBtn);
+        }
+        mFooter.appendChild(selectBtn);
+        mFooter.appendChild(closeBtn);
+
+        modal.appendChild(mHeader);
+        modal.appendChild(mBody);
+        modal.appendChild(mFooter);
+        overlay.appendChild(modal);
+        document.body.appendChild(overlay);
+
+        function closeModal() {
+            video.pause();
+            video.src = "";
+            overlay.classList.add("closing");
+            setTimeout(() => overlay.remove(), 180);
+            window.removeEventListener("keydown", onKeyDown);
+            closeCurrentModal = null;
+        }
+        closeCurrentModal = closeModal;
+        overlay.closePreview = closeModal;
+
+        function onKeyDown(e) {
+            if (e.key === "Escape") {
+                closeModal();
+            }
+        }
+        window.addEventListener("keydown", onKeyDown);
+
+        mHeader.querySelector(".minimax-modal-close-btn").onclick = closeModal;
+        overlay.onclick = (e) => {
+            if (e.target === overlay) closeModal();
+        };
+    }
+
+    // Function to load and render clips
+    let disposed = false;
+    let loadVersion = 0;
+    async function loadClips() {
+        if (disposed) return;
+        const version = ++loadVersion;
+        const currentProject = projectWidget?.value || "Default_Project";
+        let currentSelection = (selectionWidget?.value || "latest").trim();
+        syncToolbarState();
+
+        try {
+            const res = await api.fetchApi(`/minimax/clip_bin/list?project=${encodeURIComponent(currentProject)}`);
+            if (disposed || version !== loadVersion) return;
+            if (!res.ok) {
+                const errHtml = `<div style="padding: 12px; color: #94a3b8; font-size: 11px;">${escapeHTML(t("errBackendOffline", { status: res.status }))}</div>`;
+                deck.innerHTML = errHtml;
+                treeContainer.innerHTML = errHtml;
+                return;
+            }
+            const data = await res.json();
+            if (disposed || version !== loadVersion) return;
+            if (Array.isArray(data.project_summaries) && data.project_summaries.length > 0) {
+                projectBar.render(data.project_summaries);
+                updateProjectTriggerLabel(data.project_summaries);
+            } else if (Array.isArray(data.available_projects) && data.available_projects.length > 0) {
+                projectBar.render(data.available_projects);
+                updateProjectTriggerLabel();
+            }
+            const clips = data.clips || [];
+            lastLoadedClips = clips;
+            clearAllBtn.disabled = !clips.length;
+            if (lastCamProject !== currentProject || clips.some(c => !seenClipIds.has(c.clip_id))) pendingFit = true;
+            lastCamProject = currentProject;
+
+            // Auto-resume Auto Continue right after generating a armed Scene-Cut clip
+            const armedCutParent = String(sceneCutAfterWidget?.value || "").trim();
+            if (armedCutParent && seenClipIds.size > 0) {
+                const newCutChild = clips.find(
+                    c => c.parent_clip_id === armedCutParent && c.link_type === "scene_cut" && !seenClipIds.has(c.clip_id)
+                );
+                if (newCutChild) {
+                    setSceneCutAfter("");
+                    if (modeWidget) {
+                        modeWidget.value = MODE_OPTIONS[0].value;
+                        modeWidget.callback?.(modeWidget.value);
+                    }
+                    selectSourceClip(newCutChild.clip_id, 0, "");
+                    currentSelection = newCutChild.clip_id;
+                    syncToolbarState();
+                    showCanvasToast(t("sceneCutAutoSwitchedToast", { tag: newCutChild.shot_tag || newCutChild.clip_id.slice(-6) }));
+                }
+            }
+            clips.forEach(c => {
+                if (c?.clip_id) seenClipIds.add(c.clip_id);
+            });
+
+            // Filter clips by rating and optional search query
+            let minRating = 1;
+            const rfVal = ratingFilterWidget?.value || "";
+            if (rfVal.includes("⭐⭐⭐⭐⭐")) minRating = 5;
+            else if (rfVal.includes("⭐⭐⭐⭐")) minRating = 4;
+            else if (rfVal.includes("⭐⭐⭐")) minRating = 3;
+
+            const filteredClips = clips.filter(c => {
+                if ((c.rating || 3) < minRating) return false;
+                if (!searchQuery) return true;
+                const hay = `${c.shot_tag || ""} ${c.prompt || ""} ${c.clip_id || ""}`.toLowerCase();
+                return hay.includes(searchQuery);
+            });
+
+            syncFooterAndExportState(filteredClips, currentSelection);
+
+            if (currentView === "tree") {
+                deck.style.display = "none";
+                treeContainer.style.display = "block";
+                renderTree(filteredClips, currentSelection, currentProject);
+            } else {
+                deck.style.display = "flex";
+                treeContainer.style.display = "none";
+                renderDeck(filteredClips, currentSelection, currentProject);
+            }
+        } catch (e) {
+            console.warn("[Clip Bin] Error loading clips:", e);
+        }
+    }
+
+    function renderDeck(filteredClips, currentSelection, currentProject) {
+        deck.innerHTML = "";
+        deckCardRefs.clear();
+
+        // Latest and a context-free root are distinct selections.
+        const autoCard = document.createElement("div");
+        const isAutoActive = currentSelection.toLowerCase() === "latest" || currentSelection.toLowerCase() === "auto" || currentSelection === "";
+        autoCard.className = `minimax-clip-card auto-card ${isAutoActive ? "active" : ""}`;
+        autoCard.innerHTML = `
+            <div class="minimax-clip-thumb-wrap">
+                <div class="minimax-clip-thumb-placeholder">⚡</div>
+                ${isAutoActive ? `<div class="minimax-clip-active-badge">${escapeHTML(t("deckActiveBadge"))}</div>` : ""}
+            </div>
+            <div class="minimax-clip-body">
+                <div class="minimax-clip-shot-name">${escapeHTML(t("deckAutoTitle"))}</div>
+                <div class="minimax-clip-metrics">
+                    <span>${escapeHTML(t("deckAutoMetrics"))}</span>
+                </div>
+                <div class="minimax-clip-lineage">${escapeHTML(t("deckAutoLineage"))}</div>
+            </div>
+        `;
+        autoCard.onclick = () => {
+            selectSourceClip("latest", 0);
+            updateSelectionDisplay("latest");
+            loadClips();
+        };
+        deck.appendChild(autoCard);
+
+        const initialCard = document.createElement("div");
+        initialCard.className = "minimax-clip-card initial-card" + (currentSelection.toLowerCase() === "initial" ? " active" : "");
+        initialCard.innerHTML = `<div class="minimax-clip-body"><div class="minimax-clip-shot-name">${escapeHTML(t("deckInitialTitle"))}</div><div class="minimax-clip-lineage">${escapeHTML(t("deckInitialLineage"))}</div></div>`;
+        initialCard.onclick = () => {
+            selectSourceClip("initial", 0);
+            updateSelectionDisplay("initial");
+            loadClips();
+        };
+        deck.appendChild(initialCard);
+
+        const ghostCard = document.createElement("div");
+        applyDeckGhostContent(ghostCard, computeNextGhostSpec(filteredClips, currentSelection));
+        deckGhostCardEl = ghostCard;
+        deck.appendChild(ghostCard);
+        if (pendingFocusGhost) {
+            pendingFocusGhost = false;
+            ghostCard.scrollIntoView?.({ behavior: "smooth", block: "nearest", inline: "center" });
+        }
+
+        if (filteredClips.length === 0) {
+            const emptyMsg = document.createElement("div");
+            emptyMsg.style.cssText = "padding: 20px 10px; color: #64748b; font-size: 11px; white-space: nowrap;";
+            emptyMsg.innerText = t("deckEmpty");
+            deck.appendChild(emptyMsg);
+            return;
+        }
+
+        const deckClipById = new Map();
+        filteredClips.forEach(c => {
+            if (c && c.clip_id) deckClipById.set(c.clip_id, c);
+        });
+
+        filteredClips.forEach(clip => {
+            const card = document.createElement("div");
+            const isActive = currentSelection === clip.clip_id || (isAutoActive && filteredClips[0]?.clip_id === clip.clip_id);
+            card.className = `minimax-clip-card ${isActive ? "active" : ""}`;
+
+            // Thumbnail
+            const thumbWrap = document.createElement("div");
+            thumbWrap.className = "minimax-clip-thumb-wrap";
+
+            if (clip.thumbnail_url) {
+                const img = document.createElement("img");
+                img.className = "minimax-clip-thumb";
+                img.src = clip.thumbnail_url;
+                img.loading = "lazy";
+                img.onerror = () => {
+                    thumbWrap.innerHTML = `<div class="minimax-clip-thumb-placeholder">🎬</div>`;
+                };
+                thumbWrap.appendChild(img);
+            } else {
+                thumbWrap.innerHTML = `<div class="minimax-clip-thumb-placeholder">🎬</div>`;
+            }
+
+            // Video badge & play trigger
+            if (clip.has_video && clip.video_url) {
+                const vidBadge = document.createElement("div");
+                vidBadge.className = "minimax-clip-video-badge";
+                vidBadge.innerHTML = "▶ MP4";
+                vidBadge.title = t("deckPlayBadgeTitle");
+                vidBadge.onclick = (e) => {
+                    e.stopPropagation();
+                    openVideoModal(clip, currentProject);
+                };
+                thumbWrap.appendChild(vidBadge);
+
+                const playOverlay = document.createElement("button");
+                playOverlay.className = "minimax-clip-play-overlay";
+                playOverlay.innerHTML = "▶";
+                playOverlay.title = t("deckPlayTitle");
+                playOverlay.onclick = (e) => {
+                    e.stopPropagation();
+                    openVideoModal(clip, currentProject);
+                };
+                thumbWrap.appendChild(playOverlay);
+
+                // Hover-to-Play dynamic preview (muted, lightweight loop)
+                let hoverVideo = null;
+                let hoverTimer = null;
+
+                card.addEventListener("mouseenter", () => {
+                    hoverTimer = setTimeout(() => {
+                        if (!hoverVideo) {
+                            hoverVideo = document.createElement("video");
+                            hoverVideo.className = "minimax-clip-hover-video";
+                            hoverVideo.src = clip.video_url;
+                            hoverVideo.muted = true;
+                            hoverVideo.loop = true;
+                            hoverVideo.playsInline = true;
+                            hoverVideo.autoplay = true;
+                            thumbWrap.appendChild(hoverVideo);
+                        }
+                        hoverVideo.play().catch(() => {});
+                        hoverVideo.style.opacity = "1";
+                    }, 180);
+                });
+
+                card.addEventListener("mouseleave", () => {
+                    if (hoverTimer) {
+                        clearTimeout(hoverTimer);
+                        hoverTimer = null;
+                    }
+                    if (hoverVideo) {
+                        hoverVideo.pause();
+                        hoverVideo.style.opacity = "0";
+                        const vRef = hoverVideo;
+                        hoverVideo = null;
+                        setTimeout(() => {
+                            if (vRef && vRef.parentNode) {
+                                vRef.remove();
+                            }
+                        }, 200);
+                    }
+                });
+
+                // Double click to open full video modal
+                card.ondblclick = (e) => {
+                    e.stopPropagation();
+                    openVideoModal(clip, currentProject);
+                };
+            }
+
+            if (isActive) {
+                const badge = document.createElement("div");
+                badge.className = "minimax-clip-active-badge";
+                badge.innerText = t("deckActiveBadge");
+                thumbWrap.appendChild(badge);
+            }
+
+            // Visual Kept-vs-Discarded Trim Overlay on Deck card thumbnail
+            const cutOverlay = document.createElement("div");
+            cutOverlay.className = "minimax-deck-cut-overlay";
+            cutOverlay.style.display = "none";
+            const cutTrack = document.createElement("div");
+            cutTrack.className = "minimax-deck-cut-track";
+            const cutFill = document.createElement("div");
+            cutFill.className = "minimax-deck-cut-fill";
+            cutTrack.appendChild(cutFill);
+            const cutTick = document.createElement("div");
+            cutTick.className = "minimax-deck-cut-tick";
+            const cutPill = document.createElement("div");
+            cutPill.className = "minimax-deck-cut-pill";
+            cutOverlay.appendChild(cutTrack);
+            cutOverlay.appendChild(cutTick);
+            cutOverlay.appendChild(cutPill);
+            thumbWrap.appendChild(cutOverlay);
+            deckCardRefs.set(clip.clip_id, {
+                card,
+                thumbWrap,
+                clip,
+                scrubVideo: null,
+                pendingSeekSec: null,
+                cutOverlay,
+                cutFill,
+                cutTick,
+                cutPill,
+            });
+            card.appendChild(thumbWrap);
+
+            // Delete button on card
+            const delBtn = document.createElement("button");
+            delBtn.className = "minimax-clip-delete-btn";
+            delBtn.innerHTML = "✕";
+            delBtn.title = t("deckDeleteTitle");
+            delBtn.onclick = async (e) => {
+                e.stopPropagation();
+                const ok = confirm(t("confirmDeleteClip", { tag: clip.shot_tag || clip.clip_id }));
+                if (!ok) return;
+                try {
+                    const resp = await api.fetchApi("/minimax/clip_bin/delete", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ project: currentProject, clip_id: clip.clip_id })
+                    });
+                    if (resp.ok && (await resp.json()).success) {
+                        card.style.opacity = "0";
+                        card.style.transform = "scale(0.8)";
+                        setTimeout(() => {
+                            card.remove();
+                            if (currentSelection === clip.clip_id && selectionWidget) {
+                                selectSourceClip("latest", 0);
+                                updateSelectionDisplay("latest");
+                            }
+                        }, 200);
+                    }
+                } catch (err) {
+                    console.error("[Clip Bin] Failed to delete clip:", err);
+                }
+            };
+            thumbWrap.appendChild(delBtn);
+
+            // Body
+            const body = document.createElement("div");
+            body.className = "minimax-clip-body";
+
+            // Stars (in-place update without rebuilding deck)
+            body.appendChild(renderStars(clip.rating || 3, clip.clip_id, currentProject, (newR) => {
+                clip.rating = newR;
+            }));
+
+            // Shot tag
+            const shotName = document.createElement("div");
+            shotName.className = "minimax-clip-shot-name";
+            shotName.innerText = clip.shot_tag || t("shotFallback");
+            shotName.title = `${clip.shot_tag} (${clip.clip_id})`;
+            body.appendChild(shotName);
+
+            // Metrics
+            const metrics = document.createElement("div");
+            metrics.className = "minimax-clip-metrics";
+            metrics.innerHTML = `<span>${escapeHTML(t("deckFramesUnit", { frames: clip.frames || 124 }))}</span><span>${escapeHTML(clip.duration_seconds || 5.2)}s</span>`;
+            body.appendChild(metrics);
+
+            // Lineage / Parent
+            if (clip.parent_clip_id) {
+                const lineage = document.createElement("div");
+                lineage.className = "minimax-clip-lineage";
+                if (clip.link_type === "scene_cut") {
+                    const pClip = deckClipById.get(clip.parent_clip_id);
+                    const pLabel = pClip?.shot_tag || clip.parent_clip_id.slice(-8);
+                    lineage.innerHTML = `<span class="minimax-clip-lineage-scenecut">${escapeHTML(t("deckSceneCutFrom", { id: pLabel }))}</span>`;
+                } else {
+                    let cutTagHtml = "";
+                    if (clip.parent_end_frames != null && Number(clip.parent_end_frames) > 0) {
+                        const pClip = deckClipById.get(clip.parent_clip_id);
+                        const pFull = Number(pClip?.latent_frames || pClip?.frames || 0);
+                        const pEnd = Number(clip.parent_end_frames);
+                        if (!pFull || pEnd < pFull) {
+                            const pPrefix = Math.max(0, Number(pClip?.minimax_prefix_frames || 0));
+                            const pFps = Number(pClip?.fps) > 0 ? Number(pClip.fps) : 24;
+                            const cutSec = Math.max(0.1, (pEnd - pPrefix) / pFps);
+                            cutTagHtml = `<span class="minimax-clip-lineage-cut">✂️ ${cutSec.toFixed(1)}s</span>`;
+                        }
+                    }
+                    lineage.innerHTML = `${escapeHTML(t("deckDerivedFrom", { id: clip.parent_clip_id.slice(-8) }))}${cutTagHtml}`;
+                }
+                lineage.title = t("deckParentTitle", { id: clip.parent_clip_id });
+                body.appendChild(lineage);
+            }
+
+            card.appendChild(body);
+
+            // Click to select
+            card.onclick = () => {
+                selectSourceClip(clip.clip_id, 0);
+                updateSelectionDisplay(clip.shot_tag ? `${clip.shot_tag} (${clip.clip_id.slice(-8)})` : clip.clip_id);
+                loadClips();
+            };
+
+            deck.appendChild(card);
+        });
+
+        // Apply active mid-clip cut overlay & scrub preview immediately after Deck cards mount
+        if (activeScrubClip && activeCutPoints.length >= 2) {
+            const rawCut = Number(branchCutWidget?.value || 0);
+            const maxIdx = activeCutPoints.length - 1;
+            if (rawCut > 0 && rawCut < activeCutPoints[maxIdx].bodyFrames) {
+                const matchPt = activeCutPoints.slice(0, maxIdx).reduce((best, p) =>
+                    Math.abs(p.bodyFrames - rawCut) < Math.abs(best.bodyFrames - rawCut) ? p : best
+                );
+                syncDeckScrubPreview(activeScrubClip, matchPt, activeCutPoints[maxIdx].bodyFrames);
+            }
+        }
+    }
+
+    function renderTree(filteredClips, currentSelection, currentProject) {
+        stopCanvasHoverVideo();
+
+        if (!filteredClips || filteredClips.length === 0) {
+            const gEmpty = buildGhostCanvasState([], [], 0, [], currentSelection);
+            treeScene = {
+                placed: [], edges: [], projectName: currentProject, currentSelection,
+                latestActiveId: null, customStartId: "", hasValidCustomStart: false,
+                pathIds: new Set(), exportRangeIds: new Set(),
+                ghostSpec: gEmpty.ghostSpec, ghostNode: gEmpty.ghostNode, ghostEdge: gEmpty.ghostEdge,
+                _ghostLayoutMeta: { placed: [], edges: [], totalRows: 0, clips: [], selection: currentSelection },
+            };
+            node._minimaxTreeScene = treeScene;
+            node._minimaxHitTestTree = hitTestCanvas;
+            node._minimaxGetCanvasSnapRange = getCameraSnapRange;
+            node._minimaxGetCanvasSafeInsets = getCanvasSafeInsets;
+            treeEmptyOverlay.style.display = "none";
+            settleCamera();
+            return;
+        }
+        treeEmptyOverlay.style.display = "none";
+
+        // Build Forest
+        const clipMap = new Map();
+        const roots = [];
+        filteredClips.forEach(c => {
+            clipMap.set(c.clip_id, { clip: c, id: c.clip_id, parentId: c.parent_clip_id, children: [] });
+        });
+
+        clipMap.forEach(item => {
+            let parent = null;
+            if (item.parentId) {
+                parent = clipMap.get(item.parentId);
+                if (!parent) {
+                    for (const [otherId, otherNode] of clipMap.entries()) {
+                        if (otherId.endsWith(item.parentId) || item.parentId.endsWith(otherId)) {
+                            parent = otherNode;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (parent && parent !== item) {
+                parent.children.push(item);
+                item.parent = parent;
+            } else {
+                roots.push(item);
+            }
+        });
+
+        // Compute ancestors path for currentSelection (if latest/auto, trace newest clip)
+        const pathIds = new Set();
+        const pathNodes = [];
+        const normalizedSel = currentSelection.toLowerCase();
+        const isLatestSel = ["latest", "auto", "", "0", "default"].includes(normalizedSel);
+        let curr = clipMap.get(currentSelection);
+        if (!curr && isLatestSel && filteredClips.length > 0) {
+            curr = clipMap.get(filteredClips[0].clip_id);
+        }
+        const latestActiveId = curr ? curr.id : null;
+        while (curr) {
+            pathIds.add(curr.id);
+            pathNodes.push(curr);
+            curr = curr.parent;
+        }
+        pathNodes.reverse();
+
+        const customStartId = String(exportStartWidget?.value || "").trim();
+        let rangeNodes = pathNodes;
+        let hasValidCustomStart = false;
+        if (customStartId) {
+            const sIdx = pathNodes.findIndex(n => n.id === customStartId);
+            if (sIdx >= 0) {
+                rangeNodes = pathNodes.slice(sIdx);
+                hasValidCustomStart = true;
+            } else if (exportStartWidget && pathNodes.length > 0) {
+                exportStartWidget.value = "";
+            }
+        }
+        const exportRangeIds = new Set(rangeNodes.map(n => n.id));
+
+        function countDescendants(item) {
+            let total = 0;
+            item.children.forEach(ch => { total += 1 + countDescendants(ch); });
+            return total;
+        }
+
+        // Stable chronological order: newer standalone roots at top by default (toggleable via rootSortDesc),
+        // while keeping child branches in deterministic chronological order.
+        function compareChronologicalAsc(a, b) {
+            const ta = String(a.clip.created_at || "");
+            const tb = String(b.clip.created_at || "");
+            const cmp = ta.localeCompare(tb);
+            if (cmp !== 0) return cmp;
+            return String(a.id || "").localeCompare(String(b.id || ""));
+        }
+        roots.sort((a, b) => (rootSortDesc ? compareChronologicalAsc(b, a) : compareChronologicalAsc(a, b)));
+        clipMap.forEach(item => item.children.sort(compareChronologicalAsc));
+
+        const visibleRoots = focusPathOnly && pathIds.size > 0
+            ? roots.filter(r => pathIds.has(r.id))
+            : roots;
+
+        const placed = [];
+        const edges = [];
+
+        function getVisibleChildren(item) {
+            if (focusPathOnly && pathIds.size > 0) {
+                return item.children.filter(ch => pathIds.has(ch.id));
+            }
+            if (collapsedNodes.has(item.id)) return [];
+            return item.children;
+        }
+
+        function layoutSubtree(item, col, startRow) {
+            const x = TREE_PAD_X + col * (TREE_CARD_W + TREE_COL_GAP);
+            const y = TREE_PAD_Y + startRow * (TREE_CARD_H + TREE_ROW_GAP);
+            const entry = { item, col, row: startRow, x, y, descCount: countDescendants(item) };
+            placed.push(entry);
+
+            const children = getVisibleChildren(item);
+            if (children.length === 0) return startRow + 1;
+
+            let cursorRow = startRow;
+            children.forEach(ch => {
+                const childStart = cursorRow;
+                cursorRow = layoutSubtree(ch, col + 1, childStart);
+                let cutSec = null;
+                if (ch.clip && ch.clip.parent_end_frames != null) {
+                    const pEndFrames = Number(ch.clip.parent_end_frames);
+                    const pFullFrames = Number(item.clip?.latent_frames || item.clip?.frames || 0);
+                    if (pEndFrames > 0 && (!pFullFrames || pEndFrames < pFullFrames)) {
+                        const pPrefix = Math.max(0, Number(item.clip?.minimax_prefix_frames || 0));
+                        const pFps = Number(item.clip?.fps) > 0 ? Number(item.clip.fps) : 24;
+                        cutSec = Math.max(0.1, (pEndFrames - pPrefix) / pFps);
+                    }
+                }
+                edges.push({
+                    from: entry,
+                    toId: ch.id,
+                    toX: TREE_PAD_X + (col + 1) * (TREE_CARD_W + TREE_COL_GAP),
+                    toY: TREE_PAD_Y + childStart * (TREE_CARD_H + TREE_ROW_GAP),
+                    inPath: exportRangeIds.has(item.id) && exportRangeIds.has(ch.id),
+                    isSceneCut: ch.clip?.link_type === "scene_cut",
+                    cutSec,
+                });
+            });
+            return cursorRow;
+        }
+
+        let totalRows = 0;
+        visibleRoots.forEach(rootItem => {
+            totalRows = layoutSubtree(rootItem, 0, totalRows);
+        });
+
+        const exportOrderMap = new Map();
+        rangeNodes.forEach((rn, idx) => exportOrderMap.set(rn.id, idx + 1));
+
+        const gPopulated = buildGhostCanvasState(placed, edges, totalRows, filteredClips, currentSelection);
+
+        treeScene = {
+            placed: gPopulated.placed,
+            edges: gPopulated.edges,
+            projectName: currentProject,
+            currentSelection,
+            latestActiveId,
+            customStartId,
+            hasValidCustomStart,
+            pathIds,
+            exportRangeIds,
+            exportOrderMap,
+            ghostSpec: gPopulated.ghostSpec,
+            ghostNode: gPopulated.ghostNode,
+            ghostEdge: gPopulated.ghostEdge,
+            _ghostLayoutMeta: { placed, edges, totalRows, clips: filteredClips, selection: currentSelection },
+        };
+        node._minimaxTreeScene = treeScene;
+        node._minimaxHitTestTree = hitTestCanvas;
+        node._minimaxGetCanvasSnapRange = getCameraSnapRange;
+        node._minimaxGetCanvasSafeInsets = getCanvasSafeInsets;
+
+        settleCamera();
+    }
+
+    function updateSelectionDisplay(val) {
+        selectionInfo.innerHTML = `${escapeHTML(t("selectedClipPrefix"))}: <span class="minimax-clip-bin-selected-target">${escapeHTML(val)}</span>`;
+    }
+
+    // Bind refresh button
+    refreshBtn.onclick = (e) => {
+        e.stopPropagation();
+        loadClips();
+    };
+
+    // Watch projectWidget changes
+    if (projectWidget) {
+        const origCallback = projectWidget.callback;
+        projectWidget.callback = function (v) {
+            const r = origCallback ? origCallback.apply(this, arguments) : undefined;
+            loadClips();
+            return r;
+        };
+    }
+
+    // Watch modeWidget changes
+    if (modeWidget) {
+        const origModeCallback = modeWidget.callback;
+        modeWidget.callback = function (v) {
+            const r = origModeCallback ? origModeCallback.apply(this, arguments) : undefined;
+            syncToolbarState();
+            return r;
+        };
+    }
+
+    // Watch rating filter changes
+    if (ratingFilterWidget) {
+        const origRfCallback = ratingFilterWidget.callback;
+        ratingFilterWidget.callback = function (v) {
+            const r = origRfCallback ? origRfCallback.apply(this, arguments) : undefined;
+            syncToolbarState();
+            loadClips();
+            return r;
+        };
+    }
+
+    // Watch clip_selection changes
+    if (selectionWidget) {
+        const origSelCallback = selectionWidget.callback;
+        selectionWidget.callback = function (v) {
+            const r = origSelCallback ? origSelCallback.apply(this, arguments) : undefined;
+            updateSelectionDisplay(v);
+            loadClips();
+            return r;
+        };
+    }
+
+    // Watch view_mode changes
+    if (viewModeWidget) {
+        const origVmCallback = viewModeWidget.callback;
+        viewModeWidget.callback = function (v) {
+            const r = origVmCallback ? origVmCallback.apply(this, arguments) : undefined;
+            const targetMode = String(v).toLowerCase().includes("tree") ? "tree" : "deck";
+            if (targetMode !== currentView) {
+                switchView(targetMode);
+            }
+            return r;
+        };
+    }
+
+    node._minimaxReloadClips = loadClips;
+    // Initial load
+    setTimeout(loadClips, 200);
+
+    // Auto-refresh when generation execution finishes
+    const onExecutedEvent = (e) => {
+        if (e.detail?.node === String(node.id) || e.detail?.output?.ui?.images) {
+            setTimeout(loadClips, 500);
+        }
+    };
+
+    const onStatusEvent = (e) => {
+        if (e.detail?.exec_info?.queue_remaining === 0) {
+            setTimeout(loadClips, 600);
+        }
+    };
+    api.addEventListener("executed", onExecutedEvent);
+    api.addEventListener("status", onStatusEvent);
+    const previousRemoved = node.onRemoved;
+    node.onRemoved = function () {
+        disposed = true;
+        stopCameraPhysics();
+        clearHoverPreview();
+        window.removeEventListener("mouseup", onWindowMouseUp);
+        resizeObserver?.disconnect?.();
+        if (rafId != null && typeof cancelAnimationFrame === "function") {
+            cancelAnimationFrame(rafId);
+            rafId = null;
+        }
+        closeCurrentModal?.();
+        api.removeEventListener("executed", onExecutedEvent);
+        api.removeEventListener("status", onStatusEvent);
+        return previousRemoved?.apply(this, arguments);
+    };
+}

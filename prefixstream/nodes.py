@@ -1,0 +1,2414 @@
+"""ComfyUI custom nodes for MiniMax H3 masked AV continuation and chaining.
+
+Exposes:
+- MiniMaxPrefixCacheConfig: Select continuation mode and a visible-video context length.
+- MiniMaxPrefixCacheApplier: Builds native AV masks or Safe Native fallback conditioning.
+- MiniMaxTrimPrefixLatent: Automatically trims leading overlap frames from generated clips (AV unified).
+- MiniMaxLongVideoStitcher: Smoothly stitches video and audio latents between clips in unified LATENT space.
+- MiniMaxCacheMonitor: Real-time diagnostics for VRAM, memory footprint, and session progress.
+"""
+
+import os
+import json
+import logging
+from typing import Dict, Any, Tuple, Optional
+import torch
+
+try:
+    from safetensors import safe_open
+    from safetensors.torch import load_file as st_load, save_file as st_save
+except ImportError:
+    try:
+        import safetensors.torch
+        st_load = safetensors.torch.load_file
+        st_save = safetensors.torch.save_file
+    except ImportError:
+        st_load = None
+        st_save = None
+
+logger = logging.getLogger("minimax_prefix_stream")
+
+try:
+    from .engine.continuation_state import (
+        encode_state,
+        decode_state,
+        prepare_identity_references,
+        ANCHOR_KEY,
+        SINK_ANCHORS_KEY,
+        ROOT_SPECTRAL_BASELINE_KEY,
+    )
+    from .engine.h3_grid import (
+        KVCacheConfig,
+        pixel_frames_to_latent_steps,
+        latent_steps_to_pixel_frames,
+        snap_branch_cut,
+    )
+    from .pipeline.long_video_director import LongVideoSession
+    from .pipeline.disk_stream import MiniMaxDiskVideoStreamNode
+    from .pipeline.native_masked_av import apply_native_masked_av, latent_boundaries
+    from .pipeline.anchor_sink import (
+        ANCHOR_SINK_MODES,
+        DEFAULT_KEYSTONE_BALANCE,
+        DEFAULT_KEYSTONE_TAIL_AUG,
+        DEFAULT_LATE_LOCK_RATIO,
+        is_fixed_shot_keystone_mode,
+        parse_anchor_sink_count,
+        extract_sink_anchors,
+        extract_root_spectral_baseline,
+        select_active_sink_anchors,
+        inject_sink_anchor_keyframes,
+        attach_anchor_sink_wrapper,
+        attach_fixed_shot_keystone_wrapper,
+        match_keystone_spatial,
+    )
+    from .pipeline.latent_stitcher import (
+        stitch_latent_chain,
+        load_clip_bin_lineage_latents,
+        decode_clip_bin_lineage_range,
+        decode_single_clip_with_context,
+        decode_video_continuous,
+        decode_audio_chunked,
+        DEFAULT_AUDIO_CHUNK_CORE_TICKS,
+        DEFAULT_AUDIO_CHUNK_HALO_TICKS,
+    )
+    from .pipeline.seam_protector import (
+        audio_equal_power_crossfade,
+        latent_soft_blend,
+        stitch_video_latents,
+        stitch_audio_latents,
+        trim_prefix_frames,
+        trim_audio_latents,
+        trim_audio_waveform,
+        stitch_video_images,
+        stitch_audio_waveforms,
+        trim_images_and_audio,
+        estimate_luminance_gain,
+        apply_luminance_gain_fade,
+        _standardize_image_tensor,
+        _standardize_audio_dict,
+    )
+    from .engine.clip_bin_manager import (
+        save_clip_asset,
+        load_clip_asset,
+        get_clip_dir,
+        get_project_dir,
+        list_projects,
+        load_project_index,
+        get_clips_for_selection,
+        format_clip_label,
+        pil_to_tensor,
+        create_placeholder_card,
+    )
+    from .engine.timeline_session_manager import (
+        get_or_create_timeline_session,
+        slice_video_and_audio,
+        render_timeline_indicator_image,
+        get_input_video_files,
+        resolve_video_path,
+        standardize_audio_dict,
+    )
+except (ImportError, ValueError):
+    from engine.continuation_state import (
+        encode_state,
+        decode_state,
+        prepare_identity_references,
+        ANCHOR_KEY,
+        SINK_ANCHORS_KEY,
+        ROOT_SPECTRAL_BASELINE_KEY,
+    )
+    from engine.h3_grid import (
+        KVCacheConfig,
+        pixel_frames_to_latent_steps,
+        latent_steps_to_pixel_frames,
+        snap_branch_cut,
+    )
+    from pipeline.long_video_director import LongVideoSession
+    from pipeline.disk_stream import MiniMaxDiskVideoStreamNode
+    from pipeline.native_masked_av import apply_native_masked_av, latent_boundaries
+    from pipeline.anchor_sink import (
+        ANCHOR_SINK_MODES,
+        DEFAULT_KEYSTONE_BALANCE,
+        DEFAULT_KEYSTONE_TAIL_AUG,
+        DEFAULT_LATE_LOCK_RATIO,
+        is_fixed_shot_keystone_mode,
+        parse_anchor_sink_count,
+        extract_sink_anchors,
+        extract_root_spectral_baseline,
+        select_active_sink_anchors,
+        inject_sink_anchor_keyframes,
+        attach_anchor_sink_wrapper,
+        attach_fixed_shot_keystone_wrapper,
+        match_keystone_spatial,
+    )
+    from pipeline.latent_stitcher import (
+        stitch_latent_chain,
+        load_clip_bin_lineage_latents,
+        decode_clip_bin_lineage_range,
+        decode_single_clip_with_context,
+        decode_video_continuous,
+        decode_audio_chunked,
+        DEFAULT_AUDIO_CHUNK_CORE_TICKS,
+        DEFAULT_AUDIO_CHUNK_HALO_TICKS,
+    )
+    from pipeline.seam_protector import (
+        audio_equal_power_crossfade,
+        latent_soft_blend,
+        stitch_video_latents,
+        stitch_audio_latents,
+        trim_prefix_frames,
+        trim_audio_latents,
+        trim_audio_waveform,
+        stitch_video_images,
+        stitch_audio_waveforms,
+        trim_images_and_audio,
+        estimate_luminance_gain,
+        apply_luminance_gain_fade,
+        _standardize_image_tensor,
+        _standardize_audio_dict,
+    )
+    from engine.clip_bin_manager import (
+        save_clip_asset,
+        load_clip_asset,
+        get_clip_dir,
+        get_project_dir,
+        list_projects,
+        load_project_index,
+        get_clips_for_selection,
+        format_clip_label,
+        pil_to_tensor,
+        create_placeholder_card,
+    )
+    from engine.timeline_session_manager import (
+        get_or_create_timeline_session,
+        slice_video_and_audio,
+        render_timeline_indicator_image,
+        get_input_video_files,
+        resolve_video_path,
+        standardize_audio_dict,
+    )
+
+
+class AnyType(str):
+    """Wildcard type for ComfyUI input slots to accept multiple types (STRING, VHS_FILENAMES, etc.)."""
+    def __ne__(self, __value: object) -> bool:
+        return False
+
+    def __eq__(self, __value: object) -> bool:
+        return True
+
+
+any_type = AnyType("*")
+
+
+class MiniMaxPrefixCacheConfigNode:
+    """Configures the user-facing continuation mode and video context length."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+
+        return {
+            "required": {
+                "cache_mode": ([
+                    "Native Masked AV (Recommended)",
+                    "Safe Native (Fallback)"
+                ], {
+                    "default": "Native Masked AV (Recommended)",
+                    "tooltip": "Native Masked AV 将上一段 AV latent 直接复制到目标开头，并用 ComfyUI 原生 video/audio denoise mask 分别保护；Safe Native 是短片段或旧工作流的兼容备选。"
+                }),
+                "continuation_frames": (["39", "5", "22", "56", "73", "90", "107", "124", "141", "158", "175", "192"], {
+                    "default": "39",
+                    "tooltip": "推荐默认 39 帧：1.625 秒 / 65 个音频 tick，音画时长精确对齐。5 帧仅约 0.208 秒 / 8 个 tick，音频上下文很短且需取整，声音接续可能不稳定。按 H3 的 17k+5 帧网格复制前缀。"
+                }),
+            },
+            "optional": {
+                "audio_tail_carryover": ([
+                    "Match Video Handover",
+                    "Full Previous Tail"
+                ], {
+                    "default": "Match Video Handover",
+                    "tooltip": "Match Video Handover 按视频交接位置截取音频；Full Previous Tail 也保留被视频舍弃的尾部声音，可能导致音画交接位置不同。"
+                }),
+                "audio_feather_ticks": ("INT", {
+                    "default": 0, "min": 0, "max": 16, "step": 1,
+                    "tooltip": "仅 Masked Prefix 模式生效：音频前缀末尾允许重新生成的 tick 数。0 完全保护；大于 0 会释放部分音频，可能改变交接声音。"
+                }),
+                "video_context_denoise": ("FLOAT", {
+                    "default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "tooltip": "实验项：0 完全冻结视频前缀；大于 0 使用原生软遮罩允许修正历史上下文。可对比 0/0.03/0.06；可能改善历史斑纹，也可能破坏接缝和运动一致性，尚无 H3 画质验证。"
+                }),
+                "audio_continuation_mode": (["Auto (Recommended)", "Masked Prefix", "Native Audio Guide"], {
+                    "default": "Auto (Recommended)",
+                    "tooltip": "Auto（推荐）：检测到外部参考音频(ref_audio)时自动使用 Native Audio Guide，避免冻结前缀与参考音轨冲突；无参考音频时使用 Masked Prefix 并自动施加 4 tick 羽化消除硬接缝。也可手动固定为 Masked Prefix 或 Native Audio Guide。"
+                }),
+                "anchor_sink_mode": (list(ANCHOR_SINK_MODES), {
+                    "default": ANCHOR_SINK_MODES[0],
+                    "tooltip": "【首段锚点策略】Origin 1f (Global RoPE)：把第1段首帧锚点放全局t=0，适合运镜/转场；Fixed Shot Keystone（固定机位防劣化）：专门优化人物场景变化不大的固定机位长接力——自动用第1段首帧顶替窗口 slot 0（采样完还原）+ 后半程延迟尾帽锚定 + 跳过 slot 0 阶梯加噪 + H3 光影层注意力倾斜 + 采样后 5-step 防斑校平。"
+                }),
+                "tail_noise_aug": ("FLOAT", {
+                    "default": 0.0, "min": 0.0, "max": 0.25, "step": 0.01,
+                    "tooltip": "【阶梯递减尾巴条件加噪（实验，推荐 0.05~0.12 搭配锚点模式）】仅对 DiT 看到的续写前缀施加「前重(1.8x)后轻(0.2x)」的阶梯递减条件噪：前半段削弱历史斑纹/色偏权重、逼模型回看第 1 段锚点，紧邻接缝的末帧几乎全净以锁死动作粘性；输出接缝保持原样无损。"
+                }),
+                "spectral_clamp_strength": ("FLOAT", {
+                    "default": 0.55, "min": 0.0, "max": 1.0, "step": 0.05,
+                    "tooltip": "【去噪环内 x0 单向频谱限幅（CFG=1 原生，零额外 NFE，默认 0.55，设为 0.0 关闭）】按 H3 5-step 相位对比第 1 段干净基线，仅在中段去噪步对平坦区（皮肤/背景）超出基线的高频过冲做软膝盖回拉，末步自动跳过让后续步重建自然纹理；固定机位与自由运镜通用。"
+                }),
+                "dit_feature_guard": ("FLOAT", {
+                    "default": 0.55, "min": 0.0, "max": 1.0, "step": 0.05,
+                    "tooltip": "【DiT 隐层质感护盾（double_block 前缀高频阻尼，默认 0.55，设为 0.0 关闭）】在 DiT 中后层（blocks 26-47）柔化历史前缀的高频微斑，零额外 SDPA 且无跨构图色偏；固定机位与自由运镜通用。"
+                }),
+                "ref_lighting_balance": ("FLOAT", {
+                    "default": 1.5, "min": 1.0, "max": 2.5, "step": 0.1,
+                    "tooltip": "【参考图光影层注意力倾斜（默认 x1.5，设为 1.0 关闭）】在 H3 光影/肤质层（blocks 31-47）仅对新生成视频帧 Query（不动文本/音频）把注意力权重从历史前缀迁回原始高清 ref_img（无参考图时回退到 Origin 1f 锚点），不锁机位、守恒不稀释提示词。"
+                }),
+            }
+        }
+
+    RETURN_TYPES = ("MINIMAX_CACHE_CONFIG",)
+    RETURN_NAMES = ("cache_config",)
+    FUNCTION = "create_config"
+    CATEGORY = "MiniMaxH3/PrefixStream"
+
+    def create_config(
+        self,
+        cache_mode: str = "Native Masked AV (Recommended)",
+        continuation_frames: Any = "39",
+        audio_tail_carryover: str = "Match Video Handover",
+        audio_feather_ticks: int = 0,
+        video_context_denoise: float = 0.0,
+        audio_continuation_mode: str = "Auto (Recommended)",
+        anchor_sink_mode: str = "Off (Default)",
+        tail_noise_aug: float = 0.0,
+        spectral_clamp_strength: float = 0.55,
+        dit_feature_guard: float = 0.55,
+        ref_lighting_balance: float = 1.5,
+        **kwargs
+    ) -> Tuple[KVCacheConfig]:
+        # Accept a saved legacy rolling_frames value if an old workflow sends it.
+        actual_rolling = kwargs.get("rolling_frames", continuation_frames)
+        try:
+            r_frames = int(actual_rolling)
+        except (ValueError, TypeError):
+            r_frames = 39
+
+        config = KVCacheConfig(
+            cache_mode=cache_mode,
+            rolling_frames=r_frames,
+            audio_tail_carryover=audio_tail_carryover,
+            audio_feather_ticks=int(audio_feather_ticks),
+            video_context_denoise=float(video_context_denoise),
+            audio_continuation_mode=audio_continuation_mode,
+            anchor_sink_mode=str(anchor_sink_mode or ANCHOR_SINK_MODES[0]),
+            tail_noise_aug=max(0.0, min(0.25, float(tail_noise_aug or 0.0))),
+            spectral_clamp_strength=max(0.0, min(1.0, float(spectral_clamp_strength or 0.0))),
+            dit_feature_guard=max(0.0, min(1.0, float(dit_feature_guard or 0.0))),
+            ref_lighting_balance=max(1.0, min(2.5, float(ref_lighting_balance or 1.0))),
+        )
+        return (config,)
+
+
+
+def _unpack_latent(latent_dict: Optional[Dict[str, Any]]) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Unpacks video and audio tensors from an H3 latent dict, handling NestedTensor."""
+    if latent_dict is None:
+        return None, None
+    samples = latent_dict.get("samples")
+    if samples is None:
+        return None, None
+    if isinstance(samples, torch.Tensor) and not samples.is_nested:
+        return samples, None
+    if hasattr(samples, "unbind"):
+        parts = list(samples.unbind())
+        v = parts[0]
+        a = parts[1] if len(parts) > 1 else None
+    elif hasattr(samples, "tensors"):
+        parts = samples.tensors
+        v = parts[0]
+        a = parts[1] if len(parts) > 1 else None
+    elif isinstance(samples, (tuple, list)):
+        v = samples[0]
+        a = samples[1] if len(samples) > 1 else None
+    elif isinstance(samples, torch.Tensor):
+        v = samples
+        a = None
+    else:
+        return None, None
+    if v is not None and v.ndim == 4:
+        v = v.unsqueeze(0)
+    if a is not None and a.ndim == 3:
+        a = a.unsqueeze(0)
+    return v, a
+
+
+def pack_av_latent(
+    video: torch.Tensor,
+    audio: Optional[torch.Tensor] = None,
+    original_dict: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """Packs video and audio tensors back into an H3 latent dict matching ComfyUI conventions."""
+    out = dict(original_dict) if original_dict is not None else {}
+    if audio is None:
+        out["samples"] = video
+        return out
+
+    try:
+        import comfy.nested_tensor
+        out["samples"] = comfy.nested_tensor.NestedTensor([video, audio])
+    except (ImportError, AttributeError):
+        out["samples"] = (video, audio)
+    return out
+
+
+def _pack_nested_streams(video: torch.Tensor, audio: torch.Tensor):
+    """Pack two H3 streams without importing ComfyUI during standalone tests."""
+    try:
+        import comfy.nested_tensor
+        return comfy.nested_tensor.NestedTensor((video, audio))
+    except (ImportError, AttributeError):
+        return (video, audio)
+
+
+def _has_audio_reference(conditioning: Any) -> bool:
+    """Return True when conditioning carries an external reference audio track."""
+    for item in conditioning or []:
+        if not isinstance(item, (list, tuple)) or len(item) != 2 or not isinstance(item[1], dict):
+            continue
+        for ref in item[1].get("minimax_refs") or []:
+            if isinstance(ref, dict) and (
+                ref.get("kind") in ("audio", "video_audio")
+                or ref.get("audio_latent") is not None
+            ):
+                return True
+    return False
+
+
+def _drop_head_keyframes(conditioning: Any, protected_frames: int):
+    """Remove native keyframes that collide with the hard-protected masked head."""
+    if not conditioning:
+        return conditioning
+    out = []
+    for item in conditioning:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            out.append(item)
+            continue
+        embedding, extra = item
+        updated = dict(extra)
+        prior = updated.get("minimax_keyframes") or []
+        updated["minimax_keyframes"] = [
+            dict(kf) for kf in prior
+            if float(kf.get("resolved_frame_index", 0)) >= float(protected_frames)
+        ]
+        out.append([embedding, updated])
+    return out
+
+
+def _require_native_masked_av_support() -> None:
+    """Probe for ComfyUI's native MiniMax H3 per-stream mask implementation."""
+    import inspect
+    try:
+        import comfy.model_base as model_base
+        import comfy.ldm.minimax.model as h3_model
+    except Exception as exc:
+        raise RuntimeError(
+            "Native Masked AV requires a current ComfyUI build with MiniMax H3 AV-mask support (PR #15375)."
+        ) from exc
+
+    base_cls = getattr(model_base, "MiniMaxH3", None)
+    model_cls = getattr(h3_model, "MiniMaxH3Model", None)
+    forward = getattr(model_cls, "forward", None) if model_cls is not None else None
+    inner = getattr(model_cls, "_forward", None) if model_cls is not None else None
+    scale = base_cls.__dict__.get("scale_latent_inpaint") if base_cls is not None else None
+    extra_conds = getattr(base_cls, "extra_conds", None) if base_cls is not None else None
+
+    def has_params(fn, *names):
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+        return all(name in params for name in names)
+
+    def code_names(fn):
+        import types
+        found = set()
+        def walk(code):
+            if not isinstance(code, types.CodeType):
+                return
+            found.update(code.co_names)
+            found.update(value for value in code.co_consts if isinstance(value, str))
+            for value in code.co_consts:
+                if isinstance(value, types.CodeType):
+                    walk(value)
+        walk(getattr(fn, "__code__", None))
+        return found
+
+    extra_names = code_names(extra_conds) if callable(extra_conds) else set()
+    has_mask_conds_method = (
+        callable(base_cls.__dict__.get("denoise_mask_conds"))
+        or callable(base_cls.__dict__.get("_denoise_mask_conds"))
+    ) if base_cls is not None else False
+    extra_uses_mask_conds = (
+        "denoise_mask_conds" in extra_names
+        or "_denoise_mask_conds" in extra_names
+    )
+
+    available = all((
+        base_cls is not None,
+        callable(getattr(h3_model, "mask_row_values", None)),
+        callable(forward) and has_params(forward, "denoise_mask", "audio_denoise_mask"),
+        callable(inner) and has_params(inner, "denoise_mask", "audio_denoise_mask"),
+        callable(base_cls.__dict__.get("_token_grid_masks")) if base_cls is not None else False,
+        has_mask_conds_method,
+        callable(scale) and has_params(scale, "x", "denoise_mask"),
+        callable(extra_conds) and "denoise_mask" in extra_names and extra_uses_mask_conds,
+    ))
+    if not available:
+        raise RuntimeError(
+            "Native Masked AV requires a current ComfyUI build with MiniMax H3 AV-mask support from PR #15375. "
+            "Update ComfyUI, restart it completely, and reload the workflow."
+        )
+
+
+class MiniMaxPrefixCacheApplierNode:
+    """Builds Native Masked AV sampling input or Safe Native fallback conditioning."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "conditioning": ("CONDITIONING",),
+            },
+            "optional": {
+                "cache_config": ("MINIMAX_CACHE_CONFIG",),
+                "context_latent": ("LATENT", {"tooltip": "上一段完整的 H3 音视频 LATENT。首段生成时留空。"}),
+                "target_latent": ("LATENT", {"tooltip": "连接 MiniMaxH3ReferenceToVideo 的目标 LATENT；Native Masked AV 会输出带独立音视频 noise_mask 的采样 latent。"}),
+                "identity_latent": ("LATENT", {"tooltip": "可选的固定人物/外观参考：原始参考图经 H3 VAE 编码的 latent，或首段完整 latent（仅取首帧）。续写时作为独立参考，不覆盖运动前缀。"}),
+                "continuation_model": ("MODEL", {"tooltip": "可选，仅在有 context_latent 的续写段使用。可连接经原生 LoRA 节点加载纠偏 LoRA 的模型；首段仍使用 model。不会自动下载或加载 LoRA。"}),
+            }
+        }
+
+    RETURN_TYPES = ("MODEL", "CONDITIONING", "MINIMAX_SESSION", "LATENT")
+    RETURN_NAMES = ("model", "conditioning", "session", "masked_latent")
+    FUNCTION = "apply_cache"
+    CATEGORY = "MiniMaxH3/PrefixStream"
+
+    def apply_cache(
+        self,
+        model: Any,
+        conditioning: Any,
+        cache_config: Optional[KVCacheConfig] = None,
+        context_latent: Optional[Dict[str, Any]] = None,
+        target_latent: Optional[Dict[str, Any]] = None,
+        identity_latent: Optional[Dict[str, Any]] = None,
+        continuation_model: Optional[Any] = None,
+    ) -> Tuple[Any, Any, LongVideoSession, Optional[Dict[str, Any]]]:
+        cfg = cache_config or KVCacheConfig()
+        sess = LongVideoSession(cfg)
+        ctx_target = context_latent
+        if ctx_target is not None and continuation_model is not None:
+            model = continuation_model
+
+        # Unpack video and audio from latents (supports ComfyUI NestedTensor from H3ContinuousLoadLatent)
+        v_ctx, a_ctx_from_latent = _unpack_latent(ctx_target)
+        a_ctx = a_ctx_from_latent
+        anchor = None
+        if identity_latent is not None:
+            anchor = identity_latent.get(ANCHOR_KEY)
+            if anchor is None:
+                anchor, _ = _unpack_latent(identity_latent)
+            if anchor is None or anchor.ndim != 5:
+                raise ValueError("identity_latent requires an H3 video latent [B, C, T, H, W]")
+            anchor = anchor[:, :, :1].clone()
+        conditioning, reference_state = prepare_identity_references(conditioning, ctx_target, anchor)
+        if target_latent is not None:
+            target_latent = dict(target_latent)
+            target_latent.pop(ANCHOR_KEY, None)
+            target_latent.pop("minimax_prefix_frames", None)
+            target_latent["minimax_video_start_step"] = 0
+            target_latent["minimax_audio_start_tick"] = 0
+            target_latent["minimax_global_origin_frame"] = 0
+            target_latent.update(reference_state)
+
+        def safe_native_result(reason: Optional[Exception] = None):
+            """Run the compatibility path when a native AV mask cannot be built."""
+            if reason is not None:
+                logger.warning(
+                    "[Native Masked AV] %s Falling back to Safe Native for this clip; "
+                    "use at least 5 source frames and a target longer than 5 frames to enable native masks.",
+                    reason,
+                )
+            patched_model, out_cond = sess.prepare_next_clip(
+                model_patcher=model,
+                conditioning=conditioning,
+                previous_video_latent=v_ctx,
+                previous_audio_latent=a_ctx,
+                anchor_video_latent=None,
+                source_start_step=int(ctx_target.get("minimax_video_start_step", 0)) if ctx_target else 0,
+            )
+            out_latent = target_latent
+            if isinstance(out_latent, dict) and ctx_target is not None and sess.last_rolling_frames > 0:
+                out_latent = dict(out_latent)
+                out_latent["minimax_prefix_frames"] = int(sess.last_rolling_frames)
+            return (patched_model, out_cond, sess, out_latent)
+
+        if cfg.is_native_masked_av_mode():
+            if ctx_target is None:
+                sess.last_rolling_steps = 0
+                sess.last_rolling_frames = 0
+                sess.is_current_clip_trimmed = False
+                logger.info("[Native Masked AV] Initial clip: target latent passes through without a protected prefix.")
+                return (model, conditioning, sess, target_latent)
+            if target_latent is None:
+                raise ValueError(
+                    "Native Masked AV mode requires target_latent from MiniMaxH3ReferenceToVideo. "
+                    "Connect the applier's masked_latent output to the sampler latent input."
+                )
+            if v_ctx is None or a_ctx_from_latent is None:
+                raise ValueError("Native Masked AV requires a previous latent containing both video and audio streams")
+            target_video, target_audio = _unpack_latent(target_latent)
+            if target_video is None or target_audio is None:
+                raise ValueError("Native Masked AV requires a target latent containing both video and audio streams")
+            logger.info(
+                "[Native Masked AV] Source %d video steps/%d frames, target %d video steps/%d frames.",
+                v_ctx.shape[2], latent_steps_to_pixel_frames(v_ctx.shape[2]),
+                target_video.shape[2], latent_steps_to_pixel_frames(target_video.shape[2]),
+            )
+            _require_native_masked_av_support()
+            sess.is_current_clip_trimmed = False
+            raw_audio_mode = str(cfg.audio_continuation_mode or "Auto (Recommended)").strip()
+            is_auto_audio = raw_audio_mode.lower().startswith("auto")
+            if is_auto_audio:
+                if _has_audio_reference(conditioning):
+                    effective_audio_mode = "Native Audio Guide"
+                    effective_audio_feather = int(cfg.audio_feather_ticks)
+                else:
+                    effective_audio_mode = "Masked Prefix"
+                    effective_audio_feather = int(cfg.audio_feather_ticks) if int(cfg.audio_feather_ticks) > 0 else 4
+            else:
+                effective_audio_mode = raw_audio_mode
+                effective_audio_feather = int(cfg.audio_feather_ticks)
+            try:
+                out_v, out_a, video_mask, audio_mask, plan = apply_native_masked_av(
+                    target_video=target_video,
+                    target_audio=target_audio,
+                    source_video=v_ctx,
+                    source_audio=a_ctx_from_latent,
+                    context_frames=cfg.rolling_frames,
+                    audio_tail_carryover=cfg.audio_tail_carryover,
+                    audio_feather_ticks=effective_audio_feather,
+                    source_start_step=int(ctx_target.get("minimax_video_start_step", 0)),
+                    source_audio_start_tick=int(ctx_target.get("minimax_audio_start_tick", 0)),
+                    video_context_denoise=cfg.video_context_denoise,
+                )
+            except ValueError as exc:
+                geometry_errors = (
+                    "at least 5 source frames",
+                    "consume the whole target",
+                    "has no phase-aligned",
+                )
+                if any(text in str(exc) for text in geometry_errors):
+                    return safe_native_result(exc)
+                raise
+            out_cond = _drop_head_keyframes(conditioning, int(plan["actual_context_frames"]))
+            if effective_audio_mode == "Native Audio Guide":
+                # Use the same native condition consumed by MiniMaxH3AddGuide.
+                # Freeze only video: audio rows keep their stream timestep.
+                guide = a_ctx_from_latent[..., plan["audio_start_tick"]:plan["audio_end_tick"]].clone()
+                out_a = target_audio.clone()
+                audio_mask = torch.ones_like(audio_mask)
+                guided = []
+                for embedding, extra in out_cond:
+                    updated = dict(extra)
+                    updated["minimax_keyframes"] = list(updated.get("minimax_keyframes") or []) + [
+                        {"resolved_frame_index": 0, "audio_latent": guide}
+                    ]
+                    guided.append([embedding, updated])
+                out_cond = guided
+                reason_note = " (Auto: external ref_audio detected)" if is_auto_audio else ""
+                logger.info(
+                    "[Native Audio Guide]%s Conditioning on %d inherited audio ticks; target audio is generated normally.",
+                    reason_note,
+                    plan["audio_steps"],
+                )
+            masked_latent = pack_av_latent(out_v, out_a, target_latent)
+            masked_latent["noise_mask"] = _pack_nested_streams(video_mask, audio_mask)
+            masked_latent["minimax_prefix_frames"] = int(plan["actual_context_frames"])
+
+            # Always carry Segment 1's clean anchor bank, spectral baseline & true global origin frame forward
+            src_start_step = int(ctx_target.get("minimax_video_start_step", 0))
+            sink_bank = ctx_target.get(SINK_ANCHORS_KEY)
+            if not sink_bank:
+                sink_bank = extract_sink_anchors(
+                    v_ctx,
+                    max_anchors=3,
+                    source_start_step=src_start_step,
+                )
+            root_spectral = ctx_target.get(ROOT_SPECTRAL_BASELINE_KEY)
+            if not root_spectral:
+                root_spectral = extract_root_spectral_baseline(
+                    v_ctx,
+                    source_start_step=src_start_step,
+                )
+            prev_global_origin = int(ctx_target.get("minimax_global_origin_frame", 0) or 0)
+            curr_global_origin = prev_global_origin + int(plan["source_start_frame"])
+            masked_latent["minimax_global_origin_frame"] = curr_global_origin
+            if sink_bank:
+                masked_latent[SINK_ANCHORS_KEY] = sink_bank
+            if root_spectral:
+                masked_latent[ROOT_SPECTRAL_BASELINE_KEY] = root_spectral
+
+            sink_mode = getattr(cfg, "anchor_sink_mode", "Off")
+            tail_aug = max(0.0, min(0.25, float(getattr(cfg, "tail_noise_aug", 0.0) or 0.0)))
+            spectral_clamp = max(0.0, min(1.0, float(getattr(cfg, "spectral_clamp_strength", 0.0) or 0.0)))
+            feature_guard = max(0.0, min(1.0, float(getattr(cfg, "dit_feature_guard", 0.0) or 0.0)))
+            ref_balance = max(1.0, min(2.5, float(getattr(cfg, "ref_lighting_balance", 1.0) or 1.0)))
+            if is_fixed_shot_keystone_mode(sink_mode) and sink_bank:
+                original_slot0 = out_v[:, :, 0:1].clone()
+                keystone_lat = match_keystone_spatial(sink_bank[0]["latent"], out_v)
+                out_v[:, :, 0:1] = keystone_lat.to(device=out_v.device, dtype=out_v.dtype)
+                video_mask[:, :, 0:1] = 0.0
+                masked_latent = pack_av_latent(out_v, out_a, target_latent)
+                masked_latent["noise_mask"] = _pack_nested_streams(video_mask, audio_mask)
+                masked_latent["minimax_prefix_frames"] = int(plan["actual_context_frames"])
+                masked_latent["minimax_global_origin_frame"] = curr_global_origin
+                masked_latent[SINK_ANCHORS_KEY] = sink_bank
+                if root_spectral:
+                    masked_latent[ROOT_SPECTRAL_BASELINE_KEY] = root_spectral
+
+                end_t = int(plan["end_t"])
+                parent_tail5 = v_ctx[:, :, max(0, end_t - 5):end_t].detach().cpu().contiguous().clone() if end_t >= 5 else None
+                eff_tail_aug = tail_aug if tail_aug > 0.0 else DEFAULT_KEYSTONE_TAIL_AUG
+                model = attach_fixed_shot_keystone_wrapper(
+                    model,
+                    clean_video_prefix=out_v,
+                    original_slot0=original_slot0,
+                    parent_tail5=parent_tail5,
+                    prefix_steps=int(plan["context_steps"]),
+                    tail_noise_aug=eff_tail_aug,
+                    keystone_balance=DEFAULT_KEYSTONE_BALANCE,
+                    tail_capstone_latent=keystone_lat,
+                    late_lock_ratio=DEFAULT_LATE_LOCK_RATIO,
+                    root_spectral_baseline=root_spectral,
+                    spectral_clamp_strength=spectral_clamp,
+                    dit_feature_guard=feature_guard,
+                    ref_lighting_balance=ref_balance,
+                )
+                logger.info(
+                    "[Fixed Shot Keystone] Replaced slot 0 with Segment 1 frame 0 | prefix_steps=%d | skip_first_tail_aug=%.3f | lighting_balance=x%.1f | join_match=%s | late_lock_capstone=%.2f | spectral_clamp=%.2f | dit_guard=%.2f | ref_light=x%.1f",
+                    int(plan["context_steps"]),
+                    eff_tail_aug,
+                    DEFAULT_KEYSTONE_BALANCE,
+                    parent_tail5 is not None,
+                    DEFAULT_LATE_LOCK_RATIO,
+                    spectral_clamp,
+                    feature_guard,
+                    ref_balance,
+                )
+            else:
+                anchor_count = parse_anchor_sink_count(sink_mode)
+                effective_origin = 0
+                active_anchors = []
+                if anchor_count > 0 and sink_bank:
+                    target_frames = latent_steps_to_pixel_frames(int(target_video.shape[2]))
+                    active_anchors, effective_origin = select_active_sink_anchors(
+                        sink_bank,
+                        anchor_count=anchor_count,
+                        global_origin_frame=curr_global_origin,
+                        target_frames=target_frames,
+                    )
+                    if active_anchors:
+                        out_cond = inject_sink_anchor_keyframes(out_cond, active_anchors)
+                if effective_origin > 0 or tail_aug > 0.0 or spectral_clamp > 0.0 or feature_guard > 0.0 or ref_balance > 1.0 + 1e-4:
+                    model = attach_anchor_sink_wrapper(
+                        model,
+                        clean_video_prefix=out_v,
+                        prefix_steps=int(plan["context_steps"]),
+                        effective_origin_frame=effective_origin,
+                        tail_noise_aug=tail_aug,
+                        root_spectral_baseline=root_spectral,
+                        spectral_clamp_strength=spectral_clamp,
+                        dit_feature_guard=feature_guard,
+                        ref_lighting_balance=ref_balance,
+                    )
+                    logger.info(
+                        "[Anchor Sink] Active=%d root anchor(s) at frames=%s | global_origin=%df (effective=%df) | tail_noise_aug=%.3f | spectral_clamp=%.2f | dit_guard=%.2f | ref_light=x%.1f",
+                        len(active_anchors),
+                        [a["frame_index"] for a in active_anchors],
+                        curr_global_origin,
+                        effective_origin,
+                        tail_aug,
+                        spectral_clamp,
+                        feature_guard,
+                        ref_balance,
+                    )
+
+            sess.last_rolling_steps = int(plan["context_steps"])
+            sess.last_rolling_frames = int(plan["actual_context_frames"])
+            logger.info(
+                "[Native Masked AV] Protected %d video frames; audio context %d ticks (%s, feather=%d); source latent %d:%d.",
+                sess.last_rolling_frames,
+                plan["audio_steps"],
+                effective_audio_mode,
+                plan["audio_feather_ticks"] if effective_audio_mode != "Native Audio Guide" else 0,
+                plan["start_t"],
+                plan["end_t"],
+            )
+            return (model, out_cond, sess, masked_latent)
+
+        # Safe Native fallback: inject grid-aligned keyframe conditioning only.
+        return safe_native_result()
+
+
+class MiniMaxTrimPrefixLatentNode:
+    """Automatically trims redundant prefix overlap frames from video and audio.
+    
+    SUPPORTED MODES:
+    1. Pixel & Waveform Space (RECOMMENDED): Connect decoded 'images' and 'audio'.
+       Trims decoded frames without another VAE encode/decode pass.
+    2. Latent Space: Connect 'latent'. Trims raw latent steps.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "trim_frames": ("INT", {
+                    "default": 0, "min": 0, "max": 124, "step": 1,
+                    "tooltip": "裁切的前置重叠帧数 (如 22 帧)。设为 0 且连接了 session/config 时将自动识别"
+                }),
+            },
+            "optional": {
+                "images": ("IMAGE", {"tooltip": "【强烈推荐】解码后的完整画面。在像素空间裁切，彻底杜绝 VAE 闪烁与偏色！"}),
+                "audio": ("AUDIO", {"tooltip": "【强烈推荐】解码后的音频。精确同步毫秒级样本截断，杜绝音画不同步"}),
+                "latent": ("LATENT", {"tooltip": "原始采样 latent (可选，若已连接 images/audio 则无需裁切 latent)"}),
+                "session": ("MINIMAX_SESSION",),
+                "cache_config": ("MINIMAX_CACHE_CONFIG",),
+                "fps": ("FLOAT", {"default": 24.0, "min": 1.0, "max": 120.0}),
+                "match_tail": ("BOOLEAN", {"default": True, "tooltip": "尾部时长严格对齐：消除 H3 40Hz 音频与 24fps 画面约8ms的网格舍入累积误差"}),
+                "video_latent": ("LATENT",),  # Backward compatibility alias
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE", "AUDIO", "LATENT")
+    RETURN_NAMES = ("trimmed_images", "trimmed_audio", "trimmed_latent")
+    FUNCTION = "trim"
+    CATEGORY = "MiniMaxH3/PrefixStream"
+
+    def trim(
+        self,
+        trim_frames: int = 0,
+        images: Optional[torch.Tensor] = None,
+        audio: Optional[Dict[str, Any]] = None,
+        latent: Optional[Dict[str, Any]] = None,
+        video_latent: Optional[Dict[str, Any]] = None,
+        session: Optional[LongVideoSession] = None,
+        cache_config: Optional[KVCacheConfig] = None,
+        fps: float = 24.0,
+        match_tail: bool = True,
+        **kwargs
+    ) -> Tuple[Optional[torch.Tensor], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        # 1. Determine trim frame count
+        actual_trim_frames = trim_frames
+        if actual_trim_frames <= 0:
+            if session is not None:
+                # Strictly respect session: 0 for initial clip, >0 for continuation clips
+                actual_trim_frames = session.last_rolling_frames
+            elif cache_config is not None:
+                # Protect initial clip from accidental trimming when session is not connected:
+                # Only continuation clips contain 'noise_mask' in target_latent
+                target_latent = latent if latent is not None else video_latent
+                has_noise_mask = bool(target_latent is not None and isinstance(target_latent, dict) and "noise_mask" in target_latent)
+                if has_noise_mask:
+                    actual_trim_frames = int(target_latent.get("minimax_prefix_frames", cache_config.rolling_frames))
+                else:
+                    logger.info("[Trim AV] No session connected and no noise_mask in latent; preserving full initial clip (0 trim frames).")
+                    actual_trim_frames = 0
+
+
+        # 2. Pixel & audio waveform trimming (Golden Standard)
+        out_images = None
+        out_audio = None
+        if images is not None:
+            out_images, out_audio = trim_images_and_audio(
+                images=images,
+                audio=audio,
+                trim_frames=actual_trim_frames,
+                fps=fps,
+                match_tail=match_tail
+            )
+            logger.info(
+                "[Trim AV] Cleanly trimmed %d leading frames in pixel space. Output: %d frames (~%.2fs). Zero VAE flicker.",
+                actual_trim_frames, out_images.shape[0], out_images.shape[0] / float(fps)
+            )
+        elif audio is not None:
+            normalized = _standardize_audio_dict(audio)
+            if normalized is not None:
+                sr = int(normalized.get("sample_rate", 32000))
+                head = max(0, round(actual_trim_frames / fps * sr))
+                out_audio = dict(normalized, waveform=normalized["waveform"][..., head:])
+                if head > 0:
+                    out_audio.pop("minimax_audio_context", None)
+                    if head <= normalized["waveform"].shape[-1]:
+                        out_audio["minimax_audio_context"] = normalized["waveform"][..., :head]
+
+        if actual_trim_frames > 0 and session is not None:
+            session.is_current_clip_trimmed = True
+
+        # 3. Latent trimming (fallback / passthrough)
+        out_latent = None
+        target_latent = latent if latent is not None else video_latent
+        if target_latent is not None:
+            trim_steps = 0
+            if actual_trim_frames > 0:
+                trim_steps = pixel_frames_to_latent_steps(actual_trim_frames)
+
+            v, a_from_latent = _unpack_latent(target_latent)
+            if v is None:
+                v = target_latent.get("samples")
+
+            if v is not None:
+                source_step = int(target_latent.get("minimax_video_start_step", 0))
+                if actual_trim_frames > 0:
+                    bounds = latent_boundaries(v.shape[2], source_step)
+                    trim_steps = next((i for i, end in enumerate(bounds) if end >= actual_trim_frames), v.shape[2])
+                if trim_steps > 0:
+                    trimmed_v = v[:, :, trim_steps:]
+                else:
+                    trimmed_v = v
+                trimmed_a = None
+                if a_from_latent is not None:
+                    if trim_steps > 0:
+                        end_frame = latent_boundaries(source_step + trim_steps)[-1]
+                        audio_origin = int(target_latent.get("minimax_audio_start_tick", 0))
+                        audio_trim_steps = min(max(0, round(end_frame * 40.0 / 24.0) - audio_origin), a_from_latent.shape[-1])
+                        trimmed_a = trim_audio_latents(a_from_latent, audio_trim_steps)
+                    else:
+                        trimmed_a = a_from_latent
+                out_latent = pack_av_latent(trimmed_v, trimmed_a, original_dict=target_latent)
+                if trim_steps > 0:
+                    out_latent["minimax_video_start_step"] = int(target_latent.get("minimax_video_start_step", 0)) + min(trim_steps, v.shape[2])
+                    out_latent["minimax_audio_start_tick"] = int(target_latent.get("minimax_audio_start_tick", 0)) + (audio_trim_steps if a_from_latent is not None else 0)
+                    out_latent.pop("noise_mask", None)
+                    out_latent["minimax_prefix_frames"] = 0
+            else:
+                out_latent = target_latent
+
+        if out_images is None:
+            out_images = images if images is not None else torch.empty((0, 768, 1344, 3), dtype=torch.float32)
+        if out_audio is None:
+            out_audio = audio
+
+        return (out_images, out_audio, out_latent)
+
+
+
+class MiniMaxLongVideoStitcherNode:
+    """Seamlessly stitches previous long video and current newly generated clip in pixel & waveform space.
+
+    Applies:
+    1. Zero-VAE-distortion pixel-space joining with luminance gain matching and smooth cosine S-curve crossfade.
+    2. Waveform-space sample-accurate audio concatenation with complementary cosine overlap gains.
+    3. Handles initial clip mode gracefully when prev_images or prev_audio is empty or None.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "trim_frames": ("INT", {
+                    "default": 0, "min": 0, "max": 192, "step": 1,
+                    "tooltip": "当前片段在缝合前需要裁切的前缀帧数。设为 0 时若连接了 session/config 将自动获取"
+                }),
+                "crossfade_frames": ("INT", {
+                    "default": 4, "min": 0, "max": 30, "step": 1,
+                    "tooltip": "画面重叠接缝处的余弦 S 曲线混合平滑过渡帧数 (推荐 2~6 帧)"
+                }),
+                "luminance_match": ("BOOLEAN", {
+                    "default": True,
+                    "tooltip": "自动检测并平滑纠正前后片段的全局亮度色差，杜绝接缝闪光"
+                }),
+                "luminance_fade_frames": ("INT", {
+                    "default": 16, "min": 1, "max": 60, "step": 1,
+                    "tooltip": "亮度增益向原生亮度平滑回退过渡的帧数"
+                }),
+                "crossfade_ms": ("FLOAT", {
+                    "default": 15.0, "min": 0.0, "max": 500.0, "step": 1.0,
+                    "tooltip": "音频接缝余弦淡化时长（毫秒）。保留重叠上下文时交叉淡化，否则在接缝两侧淡出/淡入，保持音画时长。"
+                }),
+                "fps": ("FLOAT", {"default": 24.0, "min": 1.0, "max": 120.0}),
+            },
+            "optional": {
+                "prev_images": ("IMAGE", {"tooltip": "前置已累积的长视频画面。首段生成时可留空"}),
+                "curr_images": ("IMAGE", {"tooltip": "当前生成的片段画面 (来自 VAEDecode 或 TrimPrefix)"}),
+                "prev_audio": ("AUDIO", {"tooltip": "前置已累积的音频流。首段生成时可留空"}),
+                "curr_audio": ("AUDIO", {"tooltip": "当前生成的音频流 (来自 VAEDecodeAudio 或 TrimPrefix)"}),
+                "session": ("MINIMAX_SESSION",),
+                "cache_config": ("MINIMAX_CACHE_CONFIG",),
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE", "AUDIO", "INT")
+    RETURN_NAMES = ("stitched_images", "stitched_audio", "total_frames")
+    FUNCTION = "stitch"
+    CATEGORY = "MiniMaxH3/PrefixStream"
+
+    def stitch(
+        self,
+        trim_frames: int = 0,
+        crossfade_frames: int = 4,
+        luminance_match: bool = True,
+        luminance_fade_frames: int = 16,
+        crossfade_ms: float = 15.0,
+        fps: float = 24.0,
+        prev_images: Optional[torch.Tensor] = None,
+        curr_images: Optional[torch.Tensor] = None,
+        prev_audio: Optional[Dict[str, Any]] = None,
+        curr_audio: Optional[Dict[str, Any]] = None,
+        session: Optional[LongVideoSession] = None,
+        cache_config: Optional[KVCacheConfig] = None,
+        **kwargs
+    ) -> Tuple[Optional[torch.Tensor], Optional[Dict[str, Any]], int]:
+        # Determine trim frames for curr_images/audio
+        actual_trim_frames = trim_frames
+        if actual_trim_frames <= 0:
+            if session is not None and getattr(session, "is_current_clip_trimmed", False):
+                logger.info(
+                    "[Long Video Stitcher] Input clip was already trimmed upstream by MiniMaxTrimPrefixLatent. "
+                    "Skipping duplicate trimming (0 trim frames) to prevent audio/video loss."
+                )
+                actual_trim_frames = 0
+            elif session is not None:
+                actual_trim_frames = session.last_rolling_frames
+            elif cache_config is not None and prev_images is not None and prev_images.shape[0] > 0:
+                actual_trim_frames = cache_config.rolling_frames
+
+        # Standardize inputs
+        prev_img_std = _standardize_image_tensor(prev_images)
+        curr_img_std = _standardize_image_tensor(curr_images)
+        prev_aud_std = _standardize_audio_dict(prev_audio)
+        curr_aud_std = _standardize_audio_dict(curr_audio)
+
+        out_images = None
+        if curr_img_std is not None and curr_img_std.shape[0] > 0:
+            out_images = stitch_video_images(
+                prev_images=prev_img_std,
+                curr_images=curr_img_std,
+                trim_frames=actual_trim_frames,
+                crossfade_frames=crossfade_frames,
+                luminance_match=luminance_match,
+                luminance_fade_frames=luminance_fade_frames,
+            )
+        elif prev_img_std is not None:
+            out_images = prev_img_std
+        else:
+            out_images = torch.empty((0, 768, 1344, 3), dtype=torch.float32)
+
+        curr_total_f = curr_img_std.shape[0] if curr_img_std is not None else 0
+        out_audio = None
+        if curr_aud_std is not None:
+            out_audio = stitch_audio_waveforms(
+                prev_audio=prev_aud_std,
+                curr_audio=curr_aud_std,
+                curr_total_frames=curr_total_f,
+                trim_frames=actual_trim_frames,
+                crossfade_ms=crossfade_ms,
+                fps=fps,
+            )
+        else:
+            out_audio = prev_aud_std
+
+        total_f = int(out_images.shape[0]) if out_images is not None else 0
+        logger.info(
+            "[Long Video Stitcher] Seamlessly stitched. Total video: %d frames (~%.2fs).",
+            total_f, total_f / float(fps)
+        )
+        return (out_images, out_audio, total_f)
+
+
+class MiniMaxCacheMonitorNode:
+    """Provides operational telemetry for the current continuation session."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "session": ("MINIMAX_SESSION",),
+            }
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("telemetry_report",)
+    FUNCTION = "report"
+    CATEGORY = "MiniMaxH3/PrefixStream"
+
+    def report(self, session: LongVideoSession) -> Tuple[str]:
+        native_masked = session.config.is_native_masked_av_mode()
+        status_str = "Native Masked AV" if native_masked else "Safe Native fallback"
+        report_str = (
+            f"=== MiniMax H3 Continuation Telemetry ===\n"
+            f"Mode: {status_str}\n"
+            f"Current Clip: #{session.current_clip_index}\n"
+            f"Configured Protected Context: {session.config.rolling_frames} frames\n"
+            f"Last Protected Context: {session.last_rolling_frames} frames ({session.last_rolling_steps} latent steps)\n"
+            f"Accumulated Clips: {len(session.accumulated_video_latents)}"
+        )
+        return (report_str,)
+
+
+class MiniMaxSaveLatentNode:
+    """Saves the complete joint MiniMax H3 AV latent to safetensors for seamless continuation.
+    
+    Guarantees 100% independent, standalone operation without requiring external continuation suites.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "latent": ("LATENT", {"tooltip": "Sampler output joint AV latent to save."}),
+                "filename_prefix": ("STRING", {
+                    "default": "minimax_h3/clip",
+                    "tooltip": "Subfolder and filename prefix in ComfyUI output directory."
+                }),
+                "clip_index": ("INT", {
+                    "default": 1, "min": 0, "max": 99999, "step": 1,
+                    "tooltip": "Fixed chain slot (1, 2, 3...). 0 = auto-incrementing."
+                }),
+            },
+        }
+
+    RETURN_TYPES = ("STRING", "STRING")
+    RETURN_NAMES = ("saved_path", "latent_info")
+    OUTPUT_NODE = True
+    FUNCTION = "save"
+    CATEGORY = "MiniMaxH3/PrefixStream"
+
+    def save(
+        self,
+        latent: Dict[str, Any],
+        filename_prefix: str = "minimax_h3/clip",
+        clip_index: int = 1,
+        **kwargs
+    ) -> Tuple[str, str]:
+        if latent is None:
+            raise ValueError("MiniMaxSaveLatent: 'latent' input is required.")
+
+        video, audio = _unpack_latent(latent)
+        if video is None:
+            raise ValueError("MiniMaxSaveLatent: latent contains no video samples.")
+
+        video_cpu = video.detach().cpu().contiguous()
+        audio_cpu = audio.detach().cpu().contiguous() if audio is not None else None
+
+        try:
+            import folder_paths
+            base_dir = folder_paths.get_output_directory()
+        except Exception:
+            base_dir = "output"
+
+        target_dir = os.path.join(base_dir, os.path.dirname(filename_prefix))
+        os.makedirs(target_dir, exist_ok=True)
+
+        base_name = os.path.basename(filename_prefix)
+        if clip_index > 0:
+            filename = f"{base_name}_{clip_index:05d}.safetensors"
+        else:
+            filename = f"{base_name}_temp.safetensors"
+        full_path = os.path.join(target_dir, filename)
+
+        tensors = {"video": video_cpu}
+        if audio_cpu is not None:
+            tensors["audio"] = audio_cpu
+        state_tensors, state_metadata = encode_state(latent)
+        tensors.update(state_tensors)
+
+        frame_count = latent_steps_to_pixel_frames(video_cpu.shape[2])
+
+        if st_save is not None:
+            st_save(
+                tensors,
+                full_path,
+                metadata={
+                    "format": "minimax_h3_av_latent",
+                    "frame_count": str(frame_count),
+                    "clip_index": str(clip_index),
+                    "video_shape": json.dumps(list(video_cpu.shape)),
+                    "audio_shape": json.dumps(list(audio_cpu.shape)) if audio_cpu is not None else "none",
+                    **state_metadata,
+                }
+            )
+        else:
+            tensors["minimax_metadata"] = state_metadata
+            torch.save(tensors, full_path)
+
+        info_str = f"{frame_count} frames | Video {tuple(video_cpu.shape)}"
+        if audio_cpu is not None:
+            info_str += f" | Audio {tuple(audio_cpu.shape)}"
+        logger.info("[Save Latent] Successfully saved %s -> %s", info_str, full_path)
+        return (full_path, info_str)
+
+
+class MiniMaxLoadLatentNode:
+    """Loads a saved MiniMax H3 joint AV latent for continuation and long-video stitching.
+    
+    Guarantees 100% independent, standalone operation: compatible with any saved H3 safetensors latent.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "latent_path": ("STRING", {
+                    "default": "minimax_h3/clip",
+                    "tooltip": "Folder or filepath relative to ComfyUI output, or absolute path."
+                }),
+                "clip_index": ("INT", {
+                    "default": 1, "min": 0, "max": 99999, "step": 1,
+                    "tooltip": "Clip index to load (e.g. 1 to continue Clip 2). 0 = latest file."
+                }),
+            }
+        }
+
+    RETURN_TYPES = ("LATENT", "STRING", "STRING")
+    RETURN_NAMES = ("latent", "loaded_path", "latent_info")
+    FUNCTION = "load"
+    CATEGORY = "MiniMaxH3/PrefixStream"
+
+    def load(
+        self,
+        latent_path: str = "minimax_h3/clip",
+        clip_index: int = 1
+    ) -> Tuple[Dict[str, Any], str, str]:
+        try:
+            import folder_paths
+            base_dir = folder_paths.get_output_directory()
+        except Exception:
+            base_dir = "output"
+
+        p = (latent_path or "").strip().strip('"').strip("'")
+        if not os.path.isabs(p):
+            full_target = os.path.join(base_dir, p)
+        else:
+            full_target = p
+
+        if os.path.isfile(full_target):
+            target_file = full_target
+        else:
+            parent_dir = os.path.dirname(full_target)
+            base_name = os.path.basename(full_target)
+            if os.path.isdir(parent_dir):
+                if clip_index > 0:
+                    candidates = [f for f in os.listdir(parent_dir) if f.startswith(base_name) and f.endswith(".safetensors")]
+                    matched = [f for f in candidates if f"_{clip_index:05d}" in f or f"_{clip_index}." in f or f"_{clip_index}_" in f]
+                    if matched:
+                        target_file = os.path.join(parent_dir, matched[0])
+                    else:
+                        target_file = os.path.join(parent_dir, f"{base_name}_{clip_index:05d}.safetensors")
+                else:
+                    candidates = [os.path.join(parent_dir, f) for f in os.listdir(parent_dir) if f.endswith(".safetensors")]
+                    if candidates:
+                        target_file = max(candidates, key=os.path.getmtime)
+                    else:
+                        target_file = full_target
+            else:
+                target_file = full_target
+
+        if not os.path.exists(target_file):
+            raise FileNotFoundError(f"MiniMaxLoadLatent: file not found at '{target_file}'")
+
+        if st_load is not None:
+            tensors = st_load(target_file, device="cpu")
+            with safe_open(target_file, framework="pt", device="cpu") as stored:
+                state_metadata = stored.metadata() or {}
+        else:
+            try:
+                tensors = torch.load(target_file, map_location="cpu")
+            except RuntimeError as exc:
+                if "safetensors is not installed" in str(exc):
+                    with open(target_file, "rb") as f:
+                        tensors = torch.load(f, map_location="cpu")
+                else:
+                    raise
+
+        if "video" not in tensors:
+            raise ValueError(f"MiniMaxLoadLatent: '{target_file}' does not contain 'video' tensor.")
+
+        video = tensors["video"]
+        audio = tensors.get("audio", None)
+
+        out_latent = pack_av_latent(video, audio)
+        out_latent.update(decode_state(tensors, state_metadata if st_load is not None else tensors.get("minimax_metadata", {})))
+        frame_count = latent_steps_to_pixel_frames(video.shape[2])
+        info_str = f"{frame_count} frames | Video {tuple(video.shape)}"
+        if audio is not None:
+            info_str += f" | Audio {tuple(audio.shape)}"
+
+        logger.info("[Load Latent] Successfully loaded %s (%s)", target_file, info_str)
+        return (out_latent, target_file, info_str)
+
+
+class MiniMaxClipBinSaverNode:
+    """Saves a unified MiniMax H3 AV Latent into the Clip Bin media pool with keyframes, preview card, and rich metadata."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "latent": ("LATENT", {"tooltip": "【核心音画潜空间】采样器输出的原生联合音画 Latent (支持 MiniMax H3 官方 NestedTensor，包含完整视频与音频潜空间)"}),
+                "project_name": ("STRING", {
+                    "default": "Default_Project",
+                    "tooltip": "【项目/分镜箱名称】未连接 clip_context 时手动指定归档项目；连接 clip_context 后自动跟随媒体库当前项目"
+                }),
+            },
+            "optional": {
+                "clip_context": ("MINIMAX_CLIP_CONTEXT", {"tooltip": "【上下文总线（推荐）】直接连接媒体库选择器的 clip_context 输出，自动同步当前项目名与父镜头 ID。"}),
+                "images": ("IMAGE", {"tooltip": "【渲染像素画面】连接当前片段解码后的画面，用于生成首尾帧缩略图。"}),
+                "video_file_name": (any_type, {"forceInput": True, "tooltip": "【关联合成视频名】连接 VHS_VideoCombine 的 Filenames 输出，直接归档带音轨的 MP4。"}),
+                "prompt": ("STRING", {"forceInput": True, "tooltip": "【本段正向提示词】连接提示词文本，自动记录到镜头详情中。"}),
+                "audio": ("AUDIO", {"tooltip": "Optional sound, stored in the saved clip video."}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING", "IMAGE", "STRING")
+    RETURN_NAMES = ("clip_id", "preview_image", "bin_path")
+    OUTPUT_NODE = True
+    FUNCTION = "save_clip"
+    CATEGORY = "MiniMaxH3/ClipBin"
+
+    def save_clip(
+        self,
+        latent: Dict[str, Any],
+        project_name: str = "Default_Project",
+        shot_tag: str = "Auto (自动编号)",
+        rating: int = 3,
+        images: Optional[torch.Tensor] = None,
+        audio: Optional[Dict[str, Any]] = None,
+        prompt: str = "",
+        parent_clip_id: str = "",
+        video_file_name: Any = "",
+        save_video: bool = True,
+        clip_context: Optional[Dict[str, Any]] = None,
+        **kwargs
+    ) -> Dict[str, Any]:
+        if latent is None:
+            raise ValueError("MiniMaxClipBinSaver: 'latent' input is required.")
+
+        parent_end_steps: Optional[int] = None
+        parent_end_frames: Optional[int] = None
+        link_type = "continue"
+        if isinstance(clip_context, dict):
+            ctx_proj = str(clip_context.get("project_name", "") or "").strip()
+            if ctx_proj:
+                project_name = ctx_proj
+            ctx_parent = str(clip_context.get("clip_id", "") or "").strip()
+            ctx_cut_parent = str(clip_context.get("scene_cut_parent_id", "") or "").strip()
+            if not (parent_clip_id or "").strip():
+                if ctx_parent and ctx_parent != "[INITIAL_GENERATION]":
+                    parent_clip_id = ctx_parent
+                elif ctx_cut_parent and ctx_cut_parent != "[INITIAL_GENERATION]":
+                    parent_clip_id = ctx_cut_parent
+                    link_type = "scene_cut"
+            resolved_parent = (parent_clip_id or "").strip()
+            if resolved_parent and resolved_parent == ctx_parent:
+                raw_pes = clip_context.get("parent_end_steps")
+                raw_pef = clip_context.get("parent_end_frames")
+                if raw_pes is not None and int(raw_pes) > 0:
+                    parent_end_steps = int(raw_pes)
+                if raw_pef is not None and int(raw_pef) > 0:
+                    parent_end_frames = int(raw_pef)
+
+        video, audio_lat = _unpack_latent(latent)
+        if video is None:
+            raise ValueError("MiniMaxClipBinSaver: latent contains no video samples.")
+
+        images = _standardize_image_tensor(images)
+        audio = _standardize_audio_dict(audio)
+
+        actual_shot = (shot_tag or "").strip()
+        if actual_shot.startswith("Auto") or not actual_shot:
+            idx = load_project_index(project_name)
+            actual_shot = f"Shot {len(idx.get('clips', [])) + 1}"
+
+        # Handle video_file_name if passed as list/tuple from VHS_VideoCombine Filenames
+        resolved_video_name = ""
+        def _extract_filename(val: Any) -> str:
+            if isinstance(val, (list, tuple)):
+                if not val:
+                    return ""
+                # Prioritize video extensions in list/tuple
+                for item in val:
+                    if isinstance(item, (list, tuple)):
+                        extracted = _extract_filename(item)
+                        if extracted and any(extracted.lower().endswith(e) for e in (".mp4", ".webm", ".mov", ".mkv")):
+                            return extracted
+                    elif isinstance(item, str) and any(item.lower().endswith(e) for e in (".mp4", ".webm", ".mov", ".mkv")):
+                        return item.strip()
+                return _extract_filename(val[-1])
+            s = str(val).strip()
+            return s if s.lower() not in ("true", "false", "none") else ""
+
+        if video_file_name is not None:
+            resolved_video_name = _extract_filename(video_file_name)
+            # If it's a full path, keep basename for friendly display
+            if resolved_video_name:
+                resolved_video_name = os.path.basename(resolved_video_name)
+
+        meta_obj, clip_dir, preview_pil = save_clip_asset(
+            video_tensor=video,
+            audio_tensor=audio_lat,
+            images=images,
+            project_name=project_name,
+            shot_tag=actual_shot,
+            prompt=prompt if isinstance(prompt, str) else str(prompt),
+            rating=rating,
+            parent_clip_id=parent_clip_id if isinstance(parent_clip_id, str) else str(parent_clip_id),
+            associated_video_path=resolved_video_name,
+            raw_video_source=video_file_name,
+            audio_dict=audio,
+            save_video=save_video,
+            continuation_state=latent,
+            parent_end_steps=parent_end_steps,
+            parent_end_frames=parent_end_frames,
+            link_type=link_type,
+        )
+
+        preview_tensor = pil_to_tensor(preview_pil)
+
+        try:
+            import folder_paths
+            base_dir = folder_paths.get_output_directory()
+            subfolder = os.path.relpath(clip_dir, base_dir)
+        except Exception:
+            subfolder = ""
+
+        ui_images = [{
+            "filename": "preview.png",
+            "subfolder": subfolder,
+            "type": "output"
+        }]
+
+        logger.info("[Clip Bin Saver] Stored clip '%s' in '%s' (%s frames | ⭐%s | tag: %s | video: '%s')",
+                    meta_obj.clip_id, project_name, meta_obj.frames, meta_obj.rating, actual_shot, resolved_video_name)
+
+        return {
+            "ui": {"images": ui_images},
+            "result": (meta_obj.clip_id, preview_tensor, clip_dir)
+        }
+
+
+def _extract_video_frame_tensor(video_path: str, frame_index: int) -> Optional[torch.Tensor]:
+    """Best-effort single-frame PNG extraction via ffmpeg for mid-clip branch tail preview."""
+    if not video_path or not os.path.isfile(video_path) or frame_index < 0:
+        return None
+    import io
+    import shutil
+    import subprocess
+    from PIL import Image
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return None
+    try:
+        cmd = [
+            ffmpeg_bin,
+            "-v", "error",
+            "-i", video_path,
+            "-vf", f"select=eq(n\\,{int(frame_index)})",
+            "-frames:v", "1",
+            "-f", "image2pipe",
+            "-vcodec", "png",
+            "-",
+        ]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+        if res.returncode == 0 and res.stdout:
+            pil_img = Image.open(io.BytesIO(res.stdout))
+            return pil_to_tensor(pil_img)
+    except Exception:
+        return None
+    return None
+
+
+class MiniMaxClipBinPickerNode:
+    """Visually browses, filters, and loads clips from the Clip Bin with instant tail-frame output."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        projects = list_projects()
+        default_proj = projects[0] if projects else "Default_Project"
+        return {
+            "required": {
+                "project_name": ("STRING", {
+                    "default": default_proj,
+                    "tooltip": "【选择项目库】要读取素材的项目文件夹名称（如 Default_Project）。可在 ComfyUI 运行控制台查看已存在的项目名称列表"
+                }),
+                "mode": ([
+                    "Auto (首段全新 / 后续自动接力)",
+                    "Force Initial (强制新建首段，无上下文)",
+                    "Strict Chaining (必须接力指定或最新镜头)"
+                ], {
+                    "default": "Auto (首段全新 / 后续自动接力)",
+                    "tooltip": "【运行工作模式】\n• Auto（强烈推荐）：若项目库为空自动作为首段全新生成；后续运行时全自动接续上一段，无需任何拔线或手动操作！\n• Force Initial：强制开辟首段，忽略库内所有历史素材。\n• Strict Chaining：严格接力模式，库内无镜头时直接报错提示"
+                }),
+                "filter_rating": ([
+                    "All (1-5 ⭐)",
+                    "⭐⭐⭐+ (3+ ⭐)",
+                    "⭐⭐⭐⭐+ (4+ ⭐)",
+                    "⭐⭐⭐⭐⭐ (5 ⭐)"
+                ], {
+                    "default": "All (1-5 ⭐)",
+                    "tooltip": "【星级过滤器】只读取大于等于该评级的镜头（如过滤掉 1~3 星的测试废案，只接续 4 星或 5 星的满意镜头）"
+                }),
+                "clip_selection": ("STRING", {
+                    "default": "latest",
+                    "tooltip": "【镜头定位】\n• 填 'latest'（默认）：自动调取最新生成的优质镜头进行无缝接续\n• 填 'initial'（树根节点）：Auto 模式下全新生成，无历史上下文\n• 填 clip_id（如 clip_20260908...）：精确跳转或回溯到指定的历史镜头开启新分支\n• 填 shot 名称：按镜头标签名称匹配"
+                }),
+            },
+            "optional": {
+                "custom_clip_path": ("STRING", {
+                    "default": "",
+                    "tooltip": "【自定义物理路径覆盖】可选高级选项。填入绝对路径可直接载入任意磁盘目录下的 Clip Bin 镜头文件夹"
+                }),
+                "export_start_clip_id": ("STRING", {
+                    "default": "",
+                    "tooltip": "【导出起点镜头 ID】留空默认从根镜头导出到当前选中镜头；在树谱上点击某张卡片的“起点”即可仅导出该区间（或单段）"
+                }),
+                "branch_cut_frames": ("INT", {
+                    "default": 0, "min": 0, "max": 1024, "step": 1,
+                    "tooltip": "【下一段从哪接续（帧数）】默认 0 表示从片尾完整接力；大于 0 时按 H3 相位自动截断当前镜头并从该处开启新分支"
+                }),
+                "scene_cut_after_id": ("STRING", {
+                    "default": "",
+                    "tooltip": "【切镜前置镜头 ID】在保持全新首段（不继承上一段潜空间）的同时，将其标记为接在该镜头之后的切镜新场景，便于故事板排序与全片一键导出"
+                }),
+                "view_mode": ([
+                    "Deck (卡片流)",
+                    "Tree (关系树)"
+                ], {
+                    "default": "Deck (卡片流)",
+                    "tooltip": "【界面展现模式】卡片横向滚动流 或 分支血缘拓扑树（亦可在节点界面顶部一键切换）"
+                }),
+            }
+        }
+
+    RETURN_TYPES = ("LATENT", "IMAGE", "IMAGE", "STRING", "STRING", "STRING", "MINIMAX_CLIP_CONTEXT")
+    RETURN_NAMES = ("latent", "tail_frame", "first_frame", "prompt", "clip_id", "lineage", "clip_context")
+    FUNCTION = "pick_clip"
+    CATEGORY = "MiniMaxH3/ClipBin"
+
+    @classmethod
+    def IS_CHANGED(
+        cls,
+        project_name: str = "Default_Project",
+        mode: str = "Auto (首段全新 / 后续自动接力)",
+        filter_rating: str = "All (1-5 ⭐)",
+        clip_selection: str = "latest",
+        custom_clip_path: str = "",
+        export_start_clip_id: str = "",
+        branch_cut_frames: int = 0,
+        scene_cut_after_id: str = "",
+        **kwargs,
+    ) -> str:
+        p_name = (project_name or "Default_Project").strip()
+        sig_parts = [
+            p_name,
+            str(mode or ""),
+            str(filter_rating or ""),
+            str(clip_selection or ""),
+            str(custom_clip_path or ""),
+            str(export_start_clip_id or ""),
+            str(int(branch_cut_frames or 0)),
+            str(scene_cut_after_id or ""),
+        ]
+        try:
+            proj_dir = get_project_dir(p_name)
+            idx_path = os.path.join(proj_dir, ".bin_index.json")
+            if os.path.isfile(idx_path):
+                st = os.stat(idx_path)
+                sig_parts.append(f"{st.st_mtime_ns}:{st.st_size}")
+            else:
+                sig_parts.append("no_index")
+            custom_p = (custom_clip_path or "").strip().strip('"').strip("'")
+            if custom_p and os.path.isdir(custom_p):
+                meta_p = os.path.join(custom_p, "meta.json")
+                if os.path.isfile(meta_p):
+                    mst = os.stat(meta_p)
+                    sig_parts.append(f"custom:{mst.st_mtime_ns}:{mst.st_size}")
+        except Exception:
+            sig_parts.append("stat_err")
+        return "|".join(sig_parts)
+
+
+    def pick_clip(
+        self,
+        project_name: str = "Default_Project",
+        mode: str = "Auto (首段全新 / 后续自动接力)",
+        filter_rating: str = "All (1-5 ⭐)",
+        clip_selection: str = "latest",
+        custom_clip_path: str = "",
+        export_start_clip_id: str = "",
+        branch_cut_frames: int = 0,
+        view_mode: str = "Deck (卡片流)",
+        scene_cut_after_id: str = "",
+        **kwargs
+    ) -> Dict[str, Any]:
+        p_name = (project_name or "Default_Project").strip()
+        custom_p = (custom_clip_path or "").strip().strip('"').strip("'")
+
+        if custom_p and os.path.isdir(custom_p):
+            target_clip_dir = custom_p
+            p_name = os.path.basename(os.path.dirname(custom_p)) or p_name
+            target_clip_id = os.path.basename(custom_p)
+        else:
+            idx = load_project_index(p_name)
+            clips = idx.get("clips", [])
+
+            # Explicit root selection must not resolve to the latest saved clip.
+            selected_initial = (clip_selection or "").strip().lower() == "initial"
+            if selected_initial and mode.startswith("Strict Chaining"):
+                raise ValueError("Strict Chaining requires a clip; choose Auto or Force Initial to generate a new root.")
+            is_initial_mode = mode.startswith("Force Initial") or (
+                mode.startswith("Auto") and (selected_initial or not clips)
+            )
+
+            if is_initial_mode:
+                cut_req = (scene_cut_after_id or "").strip()
+                resolved_cut_parent = ""
+                if cut_req and clips:
+                    clip_ids = {c.get("clip_id", "") for c in clips}
+                    if cut_req.lower() in ("latest", "auto", "0", "default"):
+                        resolved_cut_parent = clips[0].get("clip_id", "")
+                    elif cut_req in clip_ids:
+                        resolved_cut_parent = cut_req
+                if resolved_cut_parent:
+                    logger.info(
+                        "[Clip Bin Picker] Operating in Scene-Cut New Shot mode for project '%s' after '%s' (Zero latent context).",
+                        p_name,
+                        resolved_cut_parent,
+                    )
+                    import json as _json
+                    cut_lineage = _json.dumps({
+                        "project": p_name,
+                        "start_clip_id": (export_start_clip_id or "").strip(),
+                        "end_clip_id": resolved_cut_parent,
+                    }, ensure_ascii=False)
+                    card = create_placeholder_card(
+                        "✂️ Scene Cut (New Shot)",
+                        f"Project: {p_name} | Follows: {resolved_cut_parent}",
+                    )
+                    placeholder_tensor = pil_to_tensor(card)
+                    initial_ctx = {
+                        "project_name": p_name,
+                        "clip_id": "[INITIAL_GENERATION]",
+                        "scene_cut_parent_id": resolved_cut_parent,
+                        "link_type": "scene_cut",
+                        "prev_latent": None,
+                        "lineage": cut_lineage,
+                    }
+                    return {
+                        "ui": {"images": []},
+                        "result": (None, placeholder_tensor, placeholder_tensor, "", "[INITIAL_GENERATION]", cut_lineage, initial_ctx),
+                    }
+                logger.info("[Clip Bin Picker] Operating in Initial Generation mode for project '%s' (Zero prior context).", p_name)
+                card = create_placeholder_card("✨ Initial Clip Mode", f"Project: {p_name} | Ready for First Clip (No Context)")
+                placeholder_tensor = pil_to_tensor(card)
+                initial_ctx = {
+                    "project_name": p_name,
+                    "clip_id": "[INITIAL_GENERATION]",
+                    "prev_latent": None,
+                    "lineage": "",
+                }
+                return {
+                    "ui": {"images": []},
+                    "result": (None, placeholder_tensor, placeholder_tensor, "", "[INITIAL_GENERATION]", "", initial_ctx)
+                }
+
+            if not clips:
+                raise ValueError(f"MiniMaxClipBinPicker: No clips found in project '{p_name}'. "
+                                 f"Switch mode to 'Auto' to generate the first clip.")
+
+            # Parse star rating filter
+            min_stars = 1
+            if filter_rating.startswith("⭐⭐⭐⭐⭐"):
+                min_stars = 5
+            elif filter_rating.startswith("⭐⭐⭐⭐"):
+                min_stars = 4
+            elif filter_rating.startswith("⭐⭐⭐"):
+                min_stars = 3
+
+            filtered = [c for c in clips if c.get("rating", 3) >= min_stars]
+            if not filtered:
+                logger.warning("[Clip Bin Picker] No clips match rating >= %s in '%s', falling back to all clips.",
+                               min_stars, p_name)
+                filtered = clips
+
+            sel = (clip_selection or "latest").strip()
+            if sel.lower() in ("latest", "", "0", "auto", "default"):
+                target_clip = filtered[0]
+                target_clip_id = target_clip["clip_id"]
+            else:
+                # Substring / exact match
+                matched = [c for c in clips if sel in c.get("clip_id", "") or sel in c.get("shot_tag", "")]
+                if matched:
+                    target_clip_id = matched[0]["clip_id"]
+                else:
+                    target_clip_id = sel
+
+        video, audio, tail_tensor, first_tensor, meta_dict = load_clip_asset(p_name, target_clip_id)
+
+        parent_end_steps: Optional[int] = None
+        parent_end_frames: Optional[int] = None
+        req_cut = int(branch_cut_frames or 0)
+        if req_cut > 0:
+            start_step = int(meta_dict.get("minimax_video_start_step", 0))
+            prefix_frames = int(meta_dict.get("minimax_prefix_frames") or 0)
+            snapped = snap_branch_cut(
+                int(video.shape[2]),
+                req_cut,
+                prefix_frames=prefix_frames,
+                start_step=start_step,
+            )
+            if snapped is not None:
+                cut_body_frames, cut_steps, cut_full_frames = snapped
+                video = video[:, :, :cut_steps].contiguous()
+                if audio is not None:
+                    cut_audio_ticks = min(int(audio.shape[-1]), int(round(cut_full_frames * 40.0 / 24.0)))
+                    if cut_audio_ticks > 0:
+                        audio = audio[..., :cut_audio_ticks].contiguous()
+                video_file = str(meta_dict.get("video_file") or "").strip()
+                if video_file:
+                    try:
+                        clip_dir = get_clip_dir(p_name, target_clip_id)
+                        extracted = _extract_video_frame_tensor(
+                            os.path.join(clip_dir, video_file),
+                            max(0, cut_body_frames - 1),
+                        )
+                        if extracted is not None:
+                            tail_tensor = extracted
+                    except Exception:
+                        pass
+                parent_end_steps = int(cut_steps)
+                parent_end_frames = int(cut_full_frames)
+                logger.info(
+                    "[Clip Bin Picker] Mid-clip branch cut on '%s': body=%df -> full=%df (%d latent steps)",
+                    target_clip_id,
+                    cut_body_frames,
+                    cut_full_frames,
+                    cut_steps,
+                )
+
+        out_latent = pack_av_latent(video, audio)
+        out_latent.update(decode_state(meta_dict, meta_dict))
+
+        # Legacy Clip Bin backfill: if this continuation clip predates sink-anchor or spectral-baseline
+        # persistence, walk parent_clip_id back to Segment 1 so Global RoPE + clean root stats still work.
+        if meta_dict.get("parent_clip_id") and (
+            not out_latent.get(SINK_ANCHORS_KEY) or not out_latent.get(ROOT_SPECTRAL_BASELINE_KEY)
+        ):
+            try:
+                proj_idx = load_project_index(p_name)
+                by_id = {c["clip_id"]: c for c in proj_idx.get("clips", []) if c.get("clip_id")}
+                chain = []
+                seen = set()
+                cur_id = target_clip_id
+                while cur_id and cur_id not in seen and cur_id in by_id:
+                    seen.add(cur_id)
+                    node_meta = by_id[cur_id]
+                    chain.append(node_meta)
+                    if str(node_meta.get("link_type") or "continue") == "scene_cut":
+                        break
+                    cur_id = node_meta.get("parent_clip_id")
+                chain.reverse()
+                if len(chain) >= 2:
+                    root_meta = chain[0]
+                    root_v, _, _, _, root_m = load_clip_asset(p_name, root_meta["clip_id"])
+                    root_start_step = int(root_m.get("minimax_video_start_step", 0))
+                    if not out_latent.get(SINK_ANCHORS_KEY):
+                        out_latent[SINK_ANCHORS_KEY] = extract_sink_anchors(
+                            root_v,
+                            max_anchors=3,
+                            source_start_step=root_start_step,
+                        )
+                    if not out_latent.get(ROOT_SPECTRAL_BASELINE_KEY):
+                        root_spec = extract_root_spectral_baseline(
+                            root_v,
+                            source_start_step=root_start_step,
+                        )
+                        if root_spec:
+                            out_latent[ROOT_SPECTRAL_BASELINE_KEY] = root_spec
+                    if int(out_latent.get("minimax_global_origin_frame", 0) or 0) <= 0:
+                        origin_acc = 0
+                        for idx_c in range(len(chain) - 1):
+                            prev_c = chain[idx_c]
+                            next_c = chain[idx_c + 1]
+                            p_end = next_c.get("parent_end_frames")
+                            p_full = int(p_end) if (p_end and int(p_end) > 0) else int(
+                                prev_c.get("latent_frames") or prev_c.get("frames") or 124
+                            )
+                            next_ov = int(next_c.get("minimax_prefix_frames") or 39)
+                            origin_acc += max(0, p_full - next_ov)
+                        out_latent["minimax_global_origin_frame"] = origin_acc
+            except Exception as exc:
+                logger.debug("[Clip Bin Picker] Skipping legacy root anchor backfill: %s", exc)
+
+        prompt_str = meta_dict.get("prompt", "")
+        frames = meta_dict.get("frames", latent_steps_to_pixel_frames(video.shape[2]))
+        logger.info("[Clip Bin Picker] Loaded clip '%s' (%s frames | ⭐%s | tag: '%s')",
+                    target_clip_id, frames, meta_dict.get("rating", 3), meta_dict.get("shot_tag", ""))
+
+        import json as _json
+        lineage_payload = _json.dumps({
+            "project": p_name,
+            "start_clip_id": (export_start_clip_id or "").strip(),
+            "end_clip_id": target_clip_id,
+        }, ensure_ascii=False)
+        clip_context = {
+            "project_name": p_name,
+            "clip_id": target_clip_id,
+            "prev_latent": out_latent,
+            "lineage": lineage_payload,
+        }
+        if parent_end_steps is not None:
+            clip_context["parent_end_steps"] = parent_end_steps
+            clip_context["parent_end_frames"] = parent_end_frames
+
+        return {
+            "ui": {"images": []},
+            "result": (out_latent, tail_tensor, first_tensor, prompt_str, target_clip_id, lineage_payload, clip_context)
+        }
+
+
+
+
+class MiniMaxClipBinTreePickerNode(MiniMaxClipBinPickerNode):
+    """Visual Tree & DAG Lineage Graph Picker for MiniMax Clip Bin.
+    
+    Identical pipeline compatibility with MiniMaxClipBinPickerNode, but defaults to
+    an interactive branching DAG tree view for exploring non-linear story branches.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        types = super().INPUT_TYPES()
+        import copy
+        types = copy.deepcopy(types)
+        types["optional"]["view_mode"] = ([
+            "Tree (关系树)",
+            "Deck (卡片流)"
+        ], {
+            "default": "Tree (关系树)",
+            "tooltip": "【界面展现模式】分支血缘拓扑树 或 卡片横向滚动流（亦可在节点界面顶部一键切换）"
+        })
+        return types
+
+    CATEGORY = "MiniMaxH3/ClipBin"
+
+
+class MiniMaxSafeVAEDecodeNode:
+    """Safe VAE Video Decoder that gracefully handles None in Initial Clip Mode.
+    
+    When samples is None (e.g. initial generation with zero prior context),
+    it safely returns an empty IMAGE tensor instead of crashing with TypeError.
+    When samples is present, it delegates to vae.decode() with full fidelity.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "vae": ("VAE",),
+            },
+            "optional": {
+                "samples": ("LATENT",),
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    FUNCTION = "decode"
+    CATEGORY = "MiniMaxH3/ClipBin"
+
+    def decode(self, vae: Any, samples: Optional[Dict[str, Any]] = None) -> Tuple[torch.Tensor]:
+        if samples is None:
+            logger.info("[Safe VAE Decode] No previous video latent provided (Initial Clip Mode). Passing through empty.")
+            return (torch.empty((0, 768, 1344, 3), dtype=torch.float32),)
+
+        v, _ = _unpack_latent(samples)
+        if v is None:
+            raw_s = samples.get("samples")
+            if raw_s is None:
+                return (torch.empty((0, 768, 1344, 3), dtype=torch.float32),)
+            v = raw_s
+
+        try:
+            images = vae.decode(v)
+            images = _standardize_image_tensor(images)
+            return (images,)
+        except Exception as e:
+            raise RuntimeError(f"Video VAE decode failed for shape {getattr(v, 'shape', None)}") from e
+
+
+class MiniMaxSafeVAEDecodeAudioNode:
+    """Safe VAE Audio Decoder that gracefully handles None in Initial Clip Mode.
+    
+    When samples is None (e.g. initial generation with zero prior context),
+    it safely returns an empty AUDIO dict instead of crashing with TypeError.
+    When samples is present, it delegates to vae.decode() with full audio fidelity.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "vae": ("VAE",),
+            },
+            "optional": {
+                "samples": ("LATENT",),
+            }
+        }
+
+    RETURN_TYPES = ("AUDIO",)
+    FUNCTION = "decode"
+    CATEGORY = "MiniMaxH3/ClipBin"
+
+    def decode(self, vae: Any, samples: Optional[Dict[str, Any]] = None) -> Tuple[Optional[Dict[str, Any]]]:
+        if samples is None:
+            logger.info("[Safe VAE Decode Audio] No previous audio latent provided (Initial Clip Mode). Passing through None.")
+            return (None,)
+
+        _, a = _unpack_latent(samples)
+        if a is None:
+            # Check if samples itself is an audio latent or dictionary
+            raw_s = samples.get("samples")
+            if raw_s is not None and hasattr(raw_s, "ndim") and raw_s.ndim <= 4:
+                a = raw_s
+            else:
+                logger.info("[Safe VAE Decode Audio] No audio stream found in latent. Passing through None.")
+                return (None,)
+
+        try:
+            audio = vae.decode(a)
+            if isinstance(audio, torch.Tensor):
+                # ComfyUI VAE.decode returns [batch, samples, channels].
+                # AUDIO consumers require [batch, channels, samples].
+                audio = audio.movedim(-1, 1)
+                std = torch.std(audio, dim=[1, 2], keepdim=True) * 5.0
+                audio = audio / std.clamp_min(1.0)
+                sr = samples.get("sample_rate", getattr(vae, "audio_sample_rate_output",
+                                 getattr(vae, "audio_sample_rate", 32000)))
+                audio = {"waveform": audio, "sample_rate": int(sr)}
+            else:
+                audio = _standardize_audio_dict(audio)
+            return (audio,)
+        except Exception as e:
+            raise RuntimeError(f"Audio VAE decode failed for shape {getattr(a, 'shape', None)}") from e
+
+
+class MiniMaxVideoChunkSlicerNode:
+    """Intelligent frame & audio slicer for long video editing (>15s).
+
+    Supports:
+    1. Direct on-demand video file streaming (Lazy Chunk Decoding) - Zero RAM/VRAM explosion!
+    2. Optional connected images Tensor (100% backward compatible).
+    3. Built-in target resolution scaling and force_fps locking.
+    4. Emits slice_context so downstream reassembler seamlessly replaces original frames.
+    """
+    @classmethod
+    def INPUT_TYPES(cls):
+        video_files = get_input_video_files()
+        return {
+            "required": {
+                "video_file": (video_files,),
+                "project_name": ("STRING", {"default": "Video_Edit_Project"}),
+                "chunk_length": ("INT", {"default": 124, "min": 16, "max": 2048, "step": 1}),
+                "chunk_index": ("INT", {"default": 0, "min": 0, "max": 9999, "step": 1}),
+                "target_width": ("INT", {"default": 0, "min": 0, "max": 7680, "step": 8}),
+                "target_height": ("INT", {"default": 0, "min": 0, "max": 4320, "step": 8}),
+                "force_fps": ("FLOAT", {"default": 24.0, "min": 1.0, "max": 120.0, "step": 0.01}),
+                "slice_mode": ([
+                    "Auto Chunk Grid (网格切分)",
+                    "Custom Range (自由区间)",
+                    "Next Unedited (自动下一未编辑段)",
+                ],),
+                "custom_start_frame": ("INT", {"default": 0, "min": 0, "max": 999999, "step": 1}),
+                "custom_end_frame": ("INT", {"default": 124, "min": 1, "max": 999999, "step": 1}),
+                "auto_advance": ([
+                    "None (手动控制)",
+                    "Next Chunk (顺序下一段)",
+                    "Next Unedited (跳至下一未编辑)",
+                ], {"default": "None (手动控制)"}),
+                "prev_ref_frames_count": ("INT", {"default": 16, "min": 1, "max": 128, "step": 1}),
+                "first_chunk_ref_mode": ([
+                    "Current Chunk First Frame (当前片段首帧)",
+                    "Black / Zero Frame (全黑空帧)",
+                ], {"default": "Current Chunk First Frame (当前片段首帧)"}),
+            },
+            "optional": {
+                "images": ("IMAGE",),
+                "audio": ("AUDIO",),
+                "fps": ("FLOAT", {"forceInput": True}),
+                "optional_first_frame_ref": ("IMAGE",),
+                "optional_prev_chunk_result": ("IMAGE",),
+            }
+        }
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, **kwargs):
+        # Allow backward-compatibility with saved workflows that had shifted widget indices
+        return True
+
+    RETURN_TYPES = (
+        "IMAGE",
+        "AUDIO",
+        "SLICE_CONTEXT",
+        "VHS_VIDEOINFO",
+        "IMAGE",
+        "FLOAT",
+        "INT",
+        "STRING",
+        "IMAGE",
+        "IMAGE",
+        "IMAGE",
+        "IMAGE",
+        "IMAGE",
+        "IMAGE",
+    )
+    RETURN_NAMES = (
+        "chunk_images",
+        "chunk_audio",
+        "slice_context",
+        "video_info",
+        "timeline_preview",
+        "fps",
+        "frame_count",
+        "slice_info",
+        "prev_last_frame",
+        "prev_ref_frames",
+        "prev_edited_last_frame",
+        "prev_orig_last_frame",
+        "prev_edited_ref_frames",
+        "prev_orig_ref_frames",
+    )
+    FUNCTION = "slice_chunk"
+    CATEGORY = "MiniMaxH3/VideoEdit"
+
+    def slice_chunk(
+        self,
+        video_file: str,
+        project_name: str,
+        chunk_length: int = 124,
+        chunk_index: int = 0,
+        target_width: int = 0,
+        target_height: int = 0,
+        force_fps: float = 24.0,
+        slice_mode: str = "Auto Chunk Grid (网格切分)",
+        custom_start_frame: int = 0,
+        custom_end_frame: int = 124,
+        auto_advance: Any = "None (手动控制)",
+        prev_ref_frames_count: int = 16,
+        first_chunk_ref_mode: str = "Current Chunk First Frame (当前片段首帧)",
+        images: Optional[torch.Tensor] = None,
+        audio: Optional[Dict[str, Any]] = None,
+        fps: Optional[Any] = None,
+        optional_first_frame_ref: Optional[torch.Tensor] = None,
+        optional_prev_chunk_result: Optional[torch.Tensor] = None,
+        **kwargs,
+    ):
+        # Sanitize auto_advance (gracefully handle legacy workflows where 24 was stored)
+        valid_modes = [
+            "None (手动控制)",
+            "Next Chunk (顺序下一段)",
+            "Next Unedited (跳至下一未编辑)",
+        ]
+        if not isinstance(auto_advance, str) or auto_advance not in valid_modes:
+            auto_advance = "None (手动控制)"
+
+        try:
+            prev_ref_frames_count = max(1, int(prev_ref_frames_count))
+        except Exception:
+            prev_ref_frames_count = 16
+
+        valid_first_modes = [
+            "Current Chunk First Frame (当前片段首帧)",
+            "Black / Zero Frame (全黑空帧)",
+        ]
+        if not isinstance(first_chunk_ref_mode, str) or first_chunk_ref_mode not in valid_first_modes:
+            first_chunk_ref_mode = "Current Chunk First Frame (当前片段首帧)"
+
+        # Robust FPS resolution
+        effective_fps = 24.0
+        try:
+            if fps is not None and str(fps).strip() != "" and float(fps) > 0:
+                effective_fps = float(fps)
+            elif force_fps is not None and float(force_fps) > 0:
+                effective_fps = float(force_fps)
+        except (ValueError, TypeError):
+            try:
+                effective_fps = float(force_fps) if force_fps else 24.0
+            except Exception:
+                effective_fps = 24.0
+        (
+            chunk_imgs,
+            chunk_aud,
+            ctx,
+            info,
+            prev_last_frame,
+            prev_ref_frames,
+            prev_edited_last_frame,
+            prev_orig_last_frame,
+            prev_edited_ref_frames,
+            prev_orig_ref_frames,
+        ) = slice_video_and_audio(
+            project_name=project_name,
+            video_file=video_file,
+            images=images,
+            audio=audio,
+            fps=effective_fps,
+            chunk_length=chunk_length,
+            chunk_index=chunk_index,
+            slice_mode=slice_mode,
+            custom_start_frame=custom_start_frame,
+            custom_end_frame=custom_end_frame,
+            target_width=target_width,
+            target_height=target_height,
+            prev_ref_frames_count=prev_ref_frames_count,
+            first_chunk_ref_mode=first_chunk_ref_mode,
+            optional_first_frame_ref=optional_first_frame_ref,
+            optional_prev_chunk_result=optional_prev_chunk_result,
+            return_ref_frames=True,
+        )
+        ctx["auto_advance"] = auto_advance
+        session = get_or_create_timeline_session(project_name)
+        preview_card = render_timeline_indicator_image(
+            session=session,
+            active_chunk_idx=ctx["chunk_index"],
+            active_start=ctx["start_frame"],
+            active_end=ctx["end_frame"],
+        )
+
+        # Construct standard VHS_VIDEOINFO compatible dictionary for downstream nodes (e.g. VHS_VideoInfo)
+        total_f = session.meta.get("total_frames", chunk_imgs.shape[0])
+        src_w = session.meta.get("width", chunk_imgs.shape[2])
+        src_h = session.meta.get("height", chunk_imgs.shape[1])
+        src_fps = float(session.meta.get("fps", effective_fps))
+        cur_f = int(chunk_imgs.shape[0])
+        cur_w = int(chunk_imgs.shape[2])
+        cur_h = int(chunk_imgs.shape[1])
+
+        video_info = {
+            "source_fps": src_fps,
+            "source_frame_count": total_f,
+            "source_duration": round(total_f / src_fps, 4) if src_fps > 0 else 0.0,
+            "source_width": src_w,
+            "source_height": src_h,
+            "loaded_fps": float(effective_fps),
+            "loaded_frame_count": cur_f,
+            "loaded_duration": round(cur_f / effective_fps, 4) if effective_fps > 0 else 0.0,
+            "loaded_width": cur_w,
+            "loaded_height": cur_h,
+        }
+
+        return (
+            chunk_imgs,
+            chunk_aud,
+            ctx,
+            video_info,
+            preview_card,
+            float(effective_fps),
+            cur_f,
+            info,
+            prev_last_frame,
+            prev_ref_frames,
+            prev_edited_last_frame,
+            prev_orig_last_frame,
+            prev_edited_ref_frames,
+            prev_orig_ref_frames,
+        )
+
+
+class MiniMaxVideoPatchReassemblerNode:
+    """Seamless in-place video patch reassembler & timeline progress tracker.
+
+    Takes generated/edited clip and automatically replaces original frames in master video.
+    Detects unedited gaps, supports seam micro-blending, and exports assembled long video.
+    """
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "edited_images": ("IMAGE",),
+                "slice_context": ("SLICE_CONTEXT",),
+                "seam_blend_frames": ("INT", {"default": 2, "min": 0, "max": 16, "step": 1}),
+                "output_mode": ([
+                    "Full Assembled Video (完整拼装长视频)",
+                    "Current Patch Only (仅当前片段)",
+                ],),
+                "save_to_session": ("BOOLEAN", {"default": True}),
+            },
+            "optional": {
+                "edited_audio": ("AUDIO",),
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE", "AUDIO", "BOOLEAN", "STRING")
+    RETURN_NAMES = ("output_images", "output_audio", "is_all_completed", "timeline_summary")
+    FUNCTION = "reassemble_patch"
+    CATEGORY = "MiniMaxH3/VideoEdit"
+
+    def reassemble_patch(
+        self,
+        edited_images: torch.Tensor,
+        slice_context: Dict[str, Any],
+        seam_blend_frames: int = 2,
+        output_mode: str = "Full Assembled Video (完整拼装长视频)",
+        save_to_session: bool = True,
+        edited_audio: Optional[Dict[str, Any]] = None,
+    ):
+        project_name = slice_context.get("project_name", "Video_Edit_Project")
+        chunk_index = slice_context.get("chunk_index", 0)
+        start_frame = slice_context.get("start_frame", 0)
+        end_frame = slice_context.get("end_frame", edited_images.shape[0])
+
+        session = get_or_create_timeline_session(project_name)
+
+        if save_to_session:
+            session.patch_chunk(
+                chunk_index=chunk_index,
+                start_frame=start_frame,
+                end_frame=end_frame,
+                edited_images=edited_images,
+                edited_audio=edited_audio,
+                seam_blend_frames=seam_blend_frames,
+            )
+
+        # Decide output
+        if "Current Patch Only" in output_mode:
+            out_imgs = edited_images
+            raw_aud = edited_audio or (session.master_audio if session.master_audio else None)
+        else:
+            # Output master assembled frames
+            out_imgs = session.get_assembled_frames()
+            raw_aud = session.master_audio
+
+        fps = float(session.meta.get("fps", 24.0))
+        dur_samples = int(round(out_imgs.shape[0] / fps * 44100))
+        out_aud = standardize_audio_dict(raw_aud, default_sr=44100, fallback_samples=dur_samples)
+
+        is_all_done = bool(session.meta.get("is_fully_assembled", False))
+        cov_pct = session.meta.get("coverage_ratio", 0.0) * 100
+        total_frames = session.meta.get("total_frames", out_imgs.shape[0])
+        fps = session.meta.get("fps", 24.0)
+        gaps = session.meta.get("gaps", [])
+
+        if is_all_done:
+            status_text = (
+                f"✅ [全部完成 100%] 项目 '{project_name}' 已完成全部 {total_frames} 帧 "
+                f"({total_frames/fps:.2f}s) 替换组装，无任何遗漏！"
+            )
+        else:
+            gap_desc = ", ".join(f"#{g['chunk_index']}({g['start_frame']}~{g['end_frame']}帧)" for g in gaps[:3])
+            if len(gaps) > 3:
+                gap_desc += f"...共{len(gaps)}处"
+            status_text = (
+                f"⚡ [拼装进度: {cov_pct:.1f}%] 项目 '{project_name}' 已成功回填 Chunk #{chunk_index}！"
+                f"\n⚠️ 尚未完成/漏编辑分段: {gap_desc}"
+            )
+
+        return (out_imgs, out_aud, is_all_done, status_text)
+
+
+class MiniMaxClipBinLineageDecodeNode:
+    """All-in-one seamless Clip Bin exporter: auto-detects per-window overlaps,
+    supports full lineage, sub-range, or single-clip export with automatic
+    leading/trailing context Halo, and runs one continuous chunked Video + Audio VAE decode.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "video_vae": ("VAE",),
+                "lineage": ("STRING", {
+                    "forceInput": True,
+                    "tooltip": "直接连接 MiniMaxClipBinTreePicker / Picker 的 lineage（或 clip_id）输出。全自动识别项目、起点与终点区间及每段真实重叠帧数。",
+                }),
+            },
+            "optional": {
+                "audio_vae": ("VAE", {"tooltip": "可选：MiniMax H3 Audio VAE。未连接时仅导出视频。"}),
+                "use_context_halo": ("BOOLEAN", {
+                    "default": True,
+                    "tooltip": "推荐开启：导出单段或中间子区间时自动借用前后相邻镜头的 Latent 上下文做 Halo 连续解码后裁切，消除首尾 VAE 边界劣化。",
+                }),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "AUDIO", "INT", "STRING")
+    RETURN_NAMES = ("images", "audio", "total_frames", "export_report")
+    FUNCTION = "export_lineage"
+    CATEGORY = "MiniMaxH3/ClipBin"
+
+    def export_lineage(
+        self,
+        video_vae: Any,
+        lineage: str,
+        audio_vae: Optional[Any] = None,
+        use_context_halo: bool = True,
+        audio_chunk_core_ticks: int = DEFAULT_AUDIO_CHUNK_CORE_TICKS,
+        audio_chunk_halo_ticks: int = DEFAULT_AUDIO_CHUNK_HALO_TICKS,
+        global_audio_normalize: bool = True,
+    ) -> Tuple[torch.Tensor, Optional[Dict[str, Any]], int, str]:
+        import json as _json
+
+        raw = (lineage or "").strip()
+        if not raw or raw == "[INITIAL_GENERATION]":
+            raise ValueError("MiniMaxClipBinLineageDecode: 请先在媒体库中选择一个已生成的镜头作为导出目标")
+
+        project_name = ""
+        start_clip_id = ""
+        end_clip_id = raw
+        if raw.startswith("{"):
+            try:
+                parsed = _json.loads(raw)
+                project_name = str(parsed.get("project", "") or "").strip()
+                start_clip_id = str(parsed.get("start_clip_id", "") or "").strip()
+                end_clip_id = str(parsed.get("end_clip_id", "") or "").strip()
+            except Exception as exc:
+                raise ValueError(f"Invalid lineage JSON: {exc}") from exc
+
+        if not end_clip_id or end_clip_id == "[INITIAL_GENERATION]":
+            raise ValueError("MiniMaxClipBinLineageDecode: 未找到有效的末端 clip_id")
+
+        images, audio_out, info = decode_clip_bin_lineage_range(
+            project_name=project_name,
+            end_clip_id=end_clip_id,
+            video_vae=video_vae,
+            audio_vae=audio_vae,
+            start_clip_id=start_clip_id,
+            use_context_halo=bool(use_context_halo),
+            audio_chunk_core_ticks=int(audio_chunk_core_ticks),
+            audio_chunk_halo_ticks=int(audio_chunk_halo_ticks),
+            global_audio_normalize=bool(global_audio_normalize),
+        )
+        out_frames = int(info["output_frames"])
+        halo_desc = (
+            f"lead_crop={info['lead_crop_frames']}f, tail_halo={info['tail_halo_video_steps']}v/{info['tail_halo_audio_ticks']}a"
+        )
+        scene_count = int(info.get("scene_count", 1) or 1)
+        cut_count = int(info.get("scene_cut_count", 0) or 0)
+        scene_desc = f" across {scene_count} scene(s) ({cut_count} cut)" if cut_count > 0 else ""
+        report = (
+            f"Exported {info['window_count']} clip(s){scene_desc} [{info['project_name']}] -> "
+            f"{out_frames} frames (~{out_frames / 24.0:.2f}s) | {halo_desc}"
+        )
+        logger.info("[Clip Bin Lineage Decode] %s", report)
+        return (images, audio_out, out_frames, report)
+
+
+class MiniMaxContextAVVAEDecodeNode:
+    """Single-clip AV VAE decoder that merges the full previous clip latent (when provided)
+    into one continuous chunked Video + Audio VAE decode pass and crops out only the new clip body.
+
+    Eliminates opening-frame flicker, boundary blur, and loudness jumps during live continuation
+    sampling without requiring separate VAEDecode, VAEDecodeAudio, and TrimPrefix nodes.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "video_vae": ("VAE",),
+                "curr_latent": ("LATENT", {
+                    "tooltip": "当前采样器输出的联合 AV Latent。",
+                }),
+            },
+            "optional": {
+                "audio_vae": ("VAE", {
+                    "tooltip": "可选：MiniMax H3 Audio VAE。未连接时仅解码视频。",
+                }),
+                "prev_latent": ("LATENT", {
+                    "tooltip": "可选：上一段的完整 Latent（接自媒体库选择器）。连接后自动将完整上一段拼在前面合并解码再精准裁切，最大化消除首段画质与音量劣化；首段无上文时自动直出。",
+                }),
+                "clip_context": ("MINIMAX_CLIP_CONTEXT", {
+                    "tooltip": "可选：连接媒体库选择器的 clip_context 总线（与 prev_latent 二选一），自动读取上一段完整 Latent 参与合并无损解码。",
+                }),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "AUDIO", "INT")
+    RETURN_NAMES = ("images", "audio", "total_frames")
+    FUNCTION = "decode_with_context"
+    CATEGORY = "MiniMaxH3/PrefixStream"
+
+    def decode_with_context(
+        self,
+        video_vae: Any,
+        curr_latent: Dict[str, Any],
+        audio_vae: Optional[Any] = None,
+        prev_latent: Optional[Dict[str, Any]] = None,
+        clip_context: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Tuple[torch.Tensor, Optional[Dict[str, Any]], int]:
+        if prev_latent is None and isinstance(clip_context, dict):
+            prev_latent = clip_context.get("prev_latent")
+        images, audio_out, info = decode_single_clip_with_context(
+            video_vae=video_vae,
+            curr_latent=curr_latent,
+            audio_vae=audio_vae,
+            prev_latent=prev_latent,
+        )
+        out_frames = int(info["output_frames"])
+        logger.info(
+            "[Context AV VAE Decode] used_prev_context=%s, decoded_steps=%d, lead_crop=%df -> output=%df (~%.2fs)",
+            info["used_prev_context"],
+            info["decoded_video_steps"],
+            info["lead_crop_frames"],
+            out_frames,
+            out_frames / 24.0,
+        )
+        return (images, audio_out, out_frames)
+
+
+NODE_CLASS_MAPPINGS = {
+    "MiniMaxDiskVideoStream": MiniMaxDiskVideoStreamNode,
+    "MiniMaxPrefixCacheConfig": MiniMaxPrefixCacheConfigNode,
+    "MiniMaxPrefixCacheApplier": MiniMaxPrefixCacheApplierNode,
+    "MiniMaxTrimPrefix": MiniMaxTrimPrefixLatentNode,
+    "MiniMaxTrimPrefixLatent": MiniMaxTrimPrefixLatentNode,
+    "MiniMaxLongVideoStitcher": MiniMaxLongVideoStitcherNode,
+    "MiniMaxClipBinLineageDecode": MiniMaxClipBinLineageDecodeNode,
+    "MiniMaxContextAVVAEDecode": MiniMaxContextAVVAEDecodeNode,
+    "MiniMaxCacheMonitor": MiniMaxCacheMonitorNode,
+    "MiniMaxSaveLatent": MiniMaxSaveLatentNode,
+    "MiniMaxLoadLatent": MiniMaxLoadLatentNode,
+    "MiniMaxClipBinSaver": MiniMaxClipBinSaverNode,
+    "PrefixStreamClipBinSaver": MiniMaxClipBinSaverNode,
+    "MiniMaxClipBinPicker": MiniMaxClipBinPickerNode,
+    "PrefixStreamClipBinPicker": MiniMaxClipBinPickerNode,
+    "MiniMaxClipBinTreePicker": MiniMaxClipBinTreePickerNode,
+    "MiniMaxSafeVAEDecode": MiniMaxSafeVAEDecodeNode,
+    "MiniMaxSafeVAEDecodeAudio": MiniMaxSafeVAEDecodeAudioNode,
+    "MiniMaxVideoChunkSlicer": MiniMaxVideoChunkSlicerNode,
+    "MiniMaxVideoPatchReassembler": MiniMaxVideoPatchReassemblerNode,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "MiniMaxDiskVideoStream": "MiniMax H3 Disk Video Stream",
+    "MiniMaxPrefixCacheConfig": "MiniMax H3 Continuation Config",
+    "MiniMaxPrefixCacheApplier": "MiniMax H3 Continuation Applier",
+    "MiniMaxTrimPrefix": "MiniMax H3 Trim Prefix (AV Master, Zero Flicker)",
+    "MiniMaxTrimPrefixLatent": "MiniMax H3 Trim Prefix Latent (AV Master)",
+    "MiniMaxLongVideoStitcher": "MiniMax H3 Long Video Stitcher (AV Seamless)",
+    "MiniMaxClipBinLineageDecode": "🎬 MiniMax H3 Clip Bin Lineage Decode",
+    "MiniMaxContextAVVAEDecode": "🎬 MiniMax H3 Context AV VAE Decode",
+    "MiniMaxCacheMonitor": "MiniMax H3 Cache Telemetry Monitor",
+    "MiniMaxSaveLatent": "MiniMax H3 Save AV Latent (Standalone)",
+    "MiniMaxLoadLatent": "MiniMax H3 Load AV Latent (Standalone)",
+    "MiniMaxClipBinSaver": "MiniMax H3 Clip Bin Saver (Media Pool)",
+    "PrefixStreamClipBinSaver": "MiniMax H3 Clip Bin Saver (PrefixStream)",
+    "MiniMaxClipBinPicker": "MiniMax H3 Clip Bin Picker (Gallery Loader)",
+    "PrefixStreamClipBinPicker": "MiniMax H3 Clip Bin Picker (PrefixStream)",
+    "MiniMaxClipBinTreePicker": "MiniMax H3 Clip Bin Tree Picker (Lineage Graph)",
+    "MiniMaxSafeVAEDecode": "MiniMax H3 Safe VAE Decode (Video)",
+    "MiniMaxSafeVAEDecodeAudio": "MiniMax H3 Safe VAE Decode (Audio)",
+    "MiniMaxVideoChunkSlicer": "🎬 MiniMax Video Chunk Slicer",
+    "MiniMaxVideoPatchReassembler": "🧩 MiniMax Video Patch Reassembler",
+}
+
+
